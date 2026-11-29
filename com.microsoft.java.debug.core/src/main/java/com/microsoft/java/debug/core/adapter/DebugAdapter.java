@@ -35,6 +35,7 @@ import com.microsoft.java.debug.core.adapter.handler.InlineValuesRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.LaunchRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.ProcessIdHandler;
 import com.microsoft.java.debug.core.adapter.handler.RefreshFramesHandler;
+import com.microsoft.java.debug.core.adapter.handler.TracingRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.RefreshVariablesHandler;
 import com.microsoft.java.debug.core.adapter.handler.RestartFrameHandler;
 import com.microsoft.java.debug.core.adapter.handler.ScopesRequestHandler;
@@ -137,6 +138,7 @@ public class DebugAdapter implements IDebugAdapter {
         registerHandlerForDebug(new BreakpointLocationsRequestHander());
         registerHandlerForDebug(new StepInTargetsRequestHandler());
         registerHandlerForDebug(new RefreshFramesHandler());
+        registerHandlerForDebug(new TracingRequestHandler());
 
         // NO_DEBUG mode only
         registerHandlerForNoDebug(new DisconnectRequestWithoutDebuggingHandler());

@@ -334,4 +334,15 @@ public class Events {
             this.shellProcessId = shellProcessId;
         }
     }
+
+    public static class TracingStateEvent extends DebugEvent {
+        public boolean recording;
+        public String debugRunId;
+
+        public TracingStateEvent(boolean recording, String debugRunId) {
+            super("tracingState");
+            this.recording = recording;
+            this.debugRunId = debugRunId;
+        }
+    }
 }

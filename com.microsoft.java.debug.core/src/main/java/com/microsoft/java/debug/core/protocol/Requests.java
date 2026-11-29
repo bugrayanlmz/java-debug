@@ -438,6 +438,10 @@ public class Requests {
          */
         public String[] affectedRootPaths;
     }
+    
+    public static class StartTracingArguments extends Arguments {
+        public String debugRunId;
+    }
 
     public static enum Command {
         INITIALIZE("initialize", InitializeArguments.class),
@@ -479,6 +483,8 @@ public class Requests {
         PROCESSID("processId", Arguments.class),
         BREAKPOINTLOCATIONS("breakpointLocations", BreakpointLocationsArguments.class),
         REFRESHFRAMES("refreshFrames", RefreshFramesArguments.class),
+        STARTTRACING("startTracing", StartTracingArguments.class),
+        STOPTRACING("stopTracing", Arguments.class),
         UNSUPPORTED("", Arguments.class);
 
         private String command;
