@@ -26,6 +26,7 @@ import com.microsoft.java.debug.core.adapter.variables.IVariableFormatter;
 import com.microsoft.java.debug.core.adapter.variables.VariableFormatterFactory;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Requests.StepFilters;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 
 import org.apache.commons.lang3.ArrayUtils;
 
@@ -72,6 +73,7 @@ public class DebugAdapterContext implements IDebugAdapterContext {
     private IExceptionManager exceptionManager = new ExceptionManager();
     private IBreakpointManager breakpointManager = new BreakpointManager();
     private IStepResultManager stepResultManager = new StepResultManager();
+    private TracingService tracingService;
     private ThreadCache threadCache = new ThreadCache();
 
     public DebugAdapterContext(IProtocolServer server, IProviderContext providerContext) {
@@ -91,6 +93,9 @@ public class DebugAdapterContext implements IDebugAdapterContext {
 
     @Override
     public void setDebugSession(IDebugSession session) {
+        if (session != debugSession) {
+            disposeTracingService();
+        }
         debugSession = session;
     }
 
@@ -229,6 +234,7 @@ public class DebugAdapterContext implements IDebugAdapterContext {
     @Override
     public void setVmTerminated() {
         vmTerminated = true;
+        disposeTracingService();
     }
 
     @Override
@@ -340,6 +346,21 @@ public class DebugAdapterContext implements IDebugAdapterContext {
     @Override
     public IStepResultManager getStepResultManager() {
         return stepResultManager;
+    }
+
+    @Override
+    public synchronized TracingService getTracingService() {
+        if (tracingService == null && debugSession != null) {
+            tracingService = new TracingService();
+        }
+        return tracingService;
+    }
+
+    private synchronized void disposeTracingService() {
+        if (tracingService != null) {
+            tracingService.dispose();
+            tracingService = null;
+        }
     }
 
     @Override
