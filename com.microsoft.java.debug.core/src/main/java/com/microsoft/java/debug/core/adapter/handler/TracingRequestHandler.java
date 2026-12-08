@@ -8,6 +8,7 @@ import com.microsoft.java.debug.core.adapter.AdapterUtils;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
+import com.microsoft.java.debug.core.adapter.tracing.TracingConfiguration;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
@@ -33,8 +34,11 @@ public class TracingRequestHandler implements IDebugRequestHandler {
 
         try {
             if (command == Command.STARTTRACING) {
+                // Manual START during a running session is completed in M6 (span stacks from the JVM call stack).
                 StartTracingArguments args = (StartTracingArguments) arguments;
-                tracing.start(args != null ? args.debugRunId : null);
+                String[] includes = args != null ? args.classIncludeFilters : null;
+                String[] excludes = args != null ? args.classExcludeFilters : null;
+                tracing.start(TracingConfiguration.of(includes, excludes));
             } else {
                 tracing.stop();
             }

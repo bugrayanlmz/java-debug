@@ -50,6 +50,7 @@ import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.LaunchMode;
 import com.microsoft.java.debug.core.adapter.ProcessConsole;
+import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Events.OutputEvent;
 import com.microsoft.java.debug.core.protocol.Events.OutputEvent.Category;
@@ -120,6 +121,10 @@ public class LaunchRequestHandler implements IDebugRequestHandler {
         }
 
         context.setLaunchMode(launchArguments.noDebug ? LaunchMode.NO_DEBUG : LaunchMode.DEBUG);
+        // ExplorViz: keep the tracing settings for the whole session, before the JVM is started.
+        context.setTracingLaunchSettings(new TracingLaunchSettings(launchArguments.debugRunId,
+                launchArguments.recordTraceOnLaunch, launchArguments.classIncludeFilters,
+                launchArguments.classExcludeFilters));
 
         activeLaunchHandler.preLaunch(launchArguments, context);
 

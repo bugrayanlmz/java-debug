@@ -126,6 +126,12 @@ public class Requests {
         public ShortenApproach shortenCommandLine = ShortenApproach.NONE;
         public String launcherScript;
         public String javaExec;
+
+        // ExplorViz tracing
+        public String debugRunId;
+        public boolean recordTraceOnLaunch = false;
+        public String[] classIncludeFilters = new String[0];
+        public String[] classExcludeFilters = new String[0];
     }
 
     public static class AttachArguments extends LaunchBaseArguments {
@@ -440,7 +446,8 @@ public class Requests {
     }
     
     public static class StartTracingArguments extends Arguments {
-        public String debugRunId;
+        public String[] classIncludeFilters = new String[0];
+        public String[] classExcludeFilters = new String[0];
     }
 
     public static enum Command {

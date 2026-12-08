@@ -26,6 +26,7 @@ import com.microsoft.java.debug.core.adapter.variables.IVariableFormatter;
 import com.microsoft.java.debug.core.adapter.variables.VariableFormatterFactory;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Requests.StepFilters;
+import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 
 import org.apache.commons.lang3.ArrayUtils;
@@ -74,6 +75,7 @@ public class DebugAdapterContext implements IDebugAdapterContext {
     private IBreakpointManager breakpointManager = new BreakpointManager();
     private IStepResultManager stepResultManager = new StepResultManager();
     private TracingService tracingService;
+    private TracingLaunchSettings tracingLaunchSettings;
     private ThreadCache threadCache = new ThreadCache();
 
     public DebugAdapterContext(IProtocolServer server, IProviderContext providerContext) {
@@ -94,7 +96,7 @@ public class DebugAdapterContext implements IDebugAdapterContext {
     @Override
     public void setDebugSession(IDebugSession session) {
         if (session != debugSession) {
-            disposeTracingService();
+            replaceTracingService(session);
         }
         debugSession = session;
     }
@@ -350,10 +352,29 @@ public class DebugAdapterContext implements IDebugAdapterContext {
 
     @Override
     public synchronized TracingService getTracingService() {
-        if (tracingService == null && debugSession != null) {
-            tracingService = new TracingService();
-        }
         return tracingService;
+    }
+
+    @Override
+    public void setTracingLaunchSettings(TracingLaunchSettings settings) {
+        this.tracingLaunchSettings = settings;
+    }
+
+    @Override
+    public TracingLaunchSettings getTracingLaunchSettings() {
+        return tracingLaunchSettings;
+    }
+
+    /**
+     * Creates the tracing service for a new debug session (once the JVM is connected),
+     * whether or not recording from launch is selected.
+     */
+    private synchronized void replaceTracingService(IDebugSession session) {
+        disposeTracingService();
+        if (session != null) {
+            String debugRunId = tracingLaunchSettings != null ? tracingLaunchSettings.debugRunId : null;
+            tracingService = new TracingService(session, debugRunId);
+        }
     }
 
     private synchronized void disposeTracingService() {

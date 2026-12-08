@@ -14,6 +14,7 @@ package com.microsoft.java.debug.core.adapter.handler;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import com.microsoft.java.debug.core.Configuration;
@@ -28,6 +29,9 @@ import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.IEvaluationProvider;
 import com.microsoft.java.debug.core.adapter.IVirtualMachineManagerProvider;
+import com.microsoft.java.debug.core.adapter.tracing.TracingConfiguration;
+import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Arguments;
@@ -61,6 +65,8 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
             debugSession.getEventHub().events().subscribe(debugEvent -> {
                 handleDebugEvent(debugEvent, debugSession, context);
             });
+            // ExplorViz: the JVM is still suspended and the EventHub is not running yet.
+            startTracingOnLaunch(context);
             // configuration is done, and start debug session.
             debugSession.start();
             return CompletableFuture.completedFuture(response);
@@ -68,6 +74,27 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
             context.getProtocolServer().sendEvent(new Events.TerminatedEvent());
             return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.EMPTY_DEBUG_SESSION, "Failed to launch debug session, the debugger will exit.");
         }
+    }
+
+    /**
+     * Starts the ExplorViz recording if the launch configuration asked for it.
+     * A failure is reported to the user, but normal debugging still goes on.
+     */
+    private void startTracingOnLaunch(IDebugAdapterContext context) {
+        TracingService tracing = context.getTracingService();
+        TracingLaunchSettings settings = context.getTracingLaunchSettings();
+        if (tracing == null || settings == null || !settings.recordTraceOnLaunch) {
+            return;
+        }
+        try {
+            tracing.start(TracingConfiguration.of(settings.classIncludeFilters, settings.classExcludeFilters));
+        } catch (Exception e) {
+            logger.log(Level.WARNING, "ExplorViz tracing could not start on launch: " + e.getMessage(), e);
+            context.getProtocolServer().sendEvent(Events.OutputEvent.createConsoleOutput(
+                    "ExplorViz tracing could not start: " + e.getMessage() + System.lineSeparator()));
+        }
+        context.getProtocolServer().sendEvent(
+                new Events.TracingStateEvent(tracing.isRecording(), tracing.getDebugRunId()));
     }
 
     private void handleDebugEvent(DebugEvent debugEvent, IDebugSession debugSession, IDebugAdapterContext context) {

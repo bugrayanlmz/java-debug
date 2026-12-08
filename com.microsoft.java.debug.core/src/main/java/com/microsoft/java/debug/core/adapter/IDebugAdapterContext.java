@@ -19,6 +19,7 @@ import com.microsoft.java.debug.core.IDebugSession;
 import com.microsoft.java.debug.core.adapter.variables.IVariableFormatter;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Requests.StepFilters;
+import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 
 public interface IDebugAdapterContext {
@@ -133,6 +134,10 @@ public interface IDebugAdapterContext {
     IStepResultManager getStepResultManager();
 
     TracingService getTracingService();
+
+    void setTracingLaunchSettings(TracingLaunchSettings settings);
+
+    TracingLaunchSettings getTracingLaunchSettings();
 
     void setShellProcessId(long shellProcessId);
 
