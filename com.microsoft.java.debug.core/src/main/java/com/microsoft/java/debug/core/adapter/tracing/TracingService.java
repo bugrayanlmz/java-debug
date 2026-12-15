@@ -20,6 +20,7 @@ import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
 import com.sun.jdi.request.MethodExitRequest;
 
+import io.opentelemetry.api.trace.Span;
 import io.reactivex.disposables.Disposable;
 
 /**
@@ -37,15 +38,19 @@ public class TracingService {
     // Session-specific: survives STOP.
     private final IDebugSession debugSession;
     private final String debugRunId;
+    private final TelemetrySettings telemetrySettings;
     private long recordingGenerationCounter = 0;
     private Disposable eventSubscription;
+    // OpenTelemetry SDK, created at the first START and kept until the session ends.
+    private TelemetryExporter telemetry;
 
     // Recording-specific: null when idle.
     private RecordingState currentRecording;
 
-    public TracingService(IDebugSession debugSession, String debugRunId) {
+    public TracingService(IDebugSession debugSession, String debugRunId, TelemetrySettings telemetrySettings) {
         this.debugSession = debugSession;
         this.debugRunId = debugRunId;
+        this.telemetrySettings = telemetrySettings != null ? telemetrySettings : TelemetrySettings.defaults();
     }
 
     /**
@@ -58,6 +63,7 @@ public class TracingService {
         }
         RecordingState recording = new RecordingState(++recordingGenerationCounter, configuration);
         try {
+            createTelemetryIfNeeded();
             subscribeToEventHub();
             createRequests(recording);
             currentRecording = recording;
@@ -69,9 +75,11 @@ public class TracingService {
             deleteRequests(recording);
             throw e;
         }
-        logger.info(String.format("ExplorViz tracing started: debugRunId=%s, generation=%d, includes=%s, excludes=%s, requests=%d",
+        logger.info(String.format("ExplorViz tracing started: debugRunId=%s, generation=%d, includes=%s, excludes=%s, "
+                + "requests=%d, service=%s, export=%s",
                 debugRunId, recording.generation, configuration.getIncludes(), configuration.getExcludes(),
-                recording.ownedRequests.size()));
+                recording.ownedRequests.size(), telemetrySettings.serviceName, telemetry.getEndpoint()));
+        exportTestSpan(recording);
     }
 
     /**
@@ -106,6 +114,30 @@ public class TracingService {
             eventSubscription.dispose();
             eventSubscription = null;
         }
+        if (telemetry != null) {
+            // Exports the spans that are still waiting. Complete flushing at STOP comes with M3.
+            telemetry.shutdown();
+            telemetry = null;
+        }
+    }
+
+    // ---- OpenTelemetry ----
+
+    private void createTelemetryIfNeeded() {
+        if (telemetry == null) {
+            telemetry = new TelemetryExporter(telemetrySettings, debugRunId);
+        }
+    }
+
+    /**
+     * M2.2: sends one test span to check the export path to the collector.
+     * Removed again when method events create real spans (M2.3).
+     */
+    private void exportTestSpan(RecordingState recording) {
+        Span span = telemetry.getTracer().spanBuilder("explorviz.tracing.test").setNoParent().startSpan();
+        span.setAttribute("explorviz.generation", recording.generation);
+        span.end();
+        telemetry.forceFlush();
     }
 
     // ---- JDI requests ----

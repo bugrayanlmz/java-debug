@@ -27,6 +27,7 @@ import com.microsoft.java.debug.core.adapter.variables.VariableFormatterFactory;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Requests.StepFilters;
 import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
+import com.microsoft.java.debug.core.adapter.tracing.TelemetrySettings;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 
 import org.apache.commons.lang3.ArrayUtils;
@@ -373,7 +374,8 @@ public class DebugAdapterContext implements IDebugAdapterContext {
         disposeTracingService();
         if (session != null) {
             String debugRunId = tracingLaunchSettings != null ? tracingLaunchSettings.debugRunId : null;
-            tracingService = new TracingService(session, debugRunId);
+            TelemetrySettings telemetry = tracingLaunchSettings != null ? tracingLaunchSettings.telemetry : null;
+            tracingService = new TracingService(session, debugRunId, telemetry);
         }
     }
 

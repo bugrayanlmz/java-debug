@@ -132,6 +132,12 @@ public class Requests {
         public boolean recordTraceOnLaunch = false;
         public String[] classIncludeFilters = new String[0];
         public String[] classExcludeFilters = new String[0];
+        // Where the spans are exported (OpenTelemetry Collector, OTLP/gRPC).
+        public String otlpEndpoint;
+        public String serviceName;
+        // 0 means the OpenTelemetry SDK default.
+        public int otlpMaxQueueSize = 0;
+        public int otlpMaxExportBatchSize = 0;
     }
 
     public static class AttachArguments extends LaunchBaseArguments {

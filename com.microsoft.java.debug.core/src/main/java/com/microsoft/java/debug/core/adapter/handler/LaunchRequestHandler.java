@@ -50,6 +50,7 @@ import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.LaunchMode;
 import com.microsoft.java.debug.core.adapter.ProcessConsole;
+import com.microsoft.java.debug.core.adapter.tracing.TelemetrySettings;
 import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Events.OutputEvent;
@@ -122,9 +123,15 @@ public class LaunchRequestHandler implements IDebugRequestHandler {
 
         context.setLaunchMode(launchArguments.noDebug ? LaunchMode.NO_DEBUG : LaunchMode.DEBUG);
         // ExplorViz: keep the tracing settings for the whole session, before the JVM is started.
+        // Without a configured service name, the main class names the application in ExplorViz.
+        String serviceName = StringUtils.isNotBlank(launchArguments.serviceName) ? launchArguments.serviceName
+                : StringUtils.isNotBlank(launchArguments.mainClass) ? parseMainClassWithoutModuleName(launchArguments.mainClass)
+                : null;
         context.setTracingLaunchSettings(new TracingLaunchSettings(launchArguments.debugRunId,
                 launchArguments.recordTraceOnLaunch, launchArguments.classIncludeFilters,
-                launchArguments.classExcludeFilters));
+                launchArguments.classExcludeFilters,
+                new TelemetrySettings(launchArguments.otlpEndpoint, serviceName,
+                        launchArguments.otlpMaxQueueSize, launchArguments.otlpMaxExportBatchSize)));
 
         activeLaunchHandler.preLaunch(launchArguments, context);
 
