@@ -2,6 +2,7 @@ package com.microsoft.java.debug.core.adapter.tracing;
 
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -23,9 +24,14 @@ class RecordingState {
     // method call of the thread that has started but not yet ended.
     final Map<Long, Deque<ActiveInvocation>> spanStacks = new HashMap<>();
 
+    // Threads whose call hierarchy can no longer be reconstructed (after a stack mismatch).
+    // Their method events are ignored until the thread dies or the recording ends.
+    final Set<Long> invalidThreadIds = new HashSet<>();
+
     // Numbers for the log at STOP.
     long startedSpans = 0;
     long endedSpans = 0;
+    long partialSpans = 0;
 
     RecordingState(long generation, TracingConfiguration configuration) {
         this.generation = generation;

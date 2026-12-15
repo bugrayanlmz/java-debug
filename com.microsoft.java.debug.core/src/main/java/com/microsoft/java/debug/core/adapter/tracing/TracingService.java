@@ -17,12 +17,14 @@ import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.event.Event;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
+import com.sun.jdi.event.ThreadDeathEvent;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
 import com.sun.jdi.request.MethodExitRequest;
 
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.context.Context;
 import io.reactivex.disposables.Disposable;
@@ -39,8 +41,12 @@ public class TracingService {
 
     /** Java method FQN (package.Class.method); the collector derives the class and file from it. */
     static final AttributeKey<String> CODE_FUNCTION_NAME = AttributeKey.stringKey("code.function.name");
-    /** false: the method end was observed. true (M2.4/M3): the span had to be ended without it. */
+    /** false: the method end was observed. true: the span had to be ended without it. */
     static final AttributeKey<Boolean> PARTIAL_END = AttributeKey.booleanKey("explorviz.partial_end");
+    /** Why a span was ended without an observed method end (only set when partial_end is true). */
+    static final AttributeKey<String> PARTIAL_END_REASON = AttributeKey.stringKey("explorviz.partial_end_reason");
+    static final String REASON_STACK_MISMATCH = "stack_mismatch";
+    static final String REASON_THREAD_TERMINATED = "thread_terminated";
 
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
 
@@ -103,8 +109,9 @@ public class TracingService {
         // Later (M3): end the spans that are still open and flush the OpenTelemetry SDK.
         long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
         logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, "
-                + "spans started=%d, ended=%d, still open=%d",
-                debugRunId, recording.generation, recording.startedSpans, recording.endedSpans, openSpans));
+                + "spans started=%d, ended=%d (partial=%d), still open=%d, invalid threads=%d",
+                debugRunId, recording.generation, recording.startedSpans, recording.endedSpans,
+                recording.partialSpans, openSpans, recording.invalidThreadIds.size()));
     }
 
     public synchronized boolean isRecording() {
@@ -216,8 +223,10 @@ public class TracingService {
                 onMethodEntry((MethodEntryEvent) event);
             } else if (event instanceof MethodExitEvent) {
                 onMethodExit((MethodExitEvent) event);
+            } else if (event instanceof ThreadDeathEvent) {
+                onThreadDeath((ThreadDeathEvent) event);
             }
-            // Later: ThreadDeathEvent (M5), VMDeathEvent / VMDisconnectEvent (M3).
+            // Later: VMDeathEvent / VMDisconnectEvent (M3).
         } catch (Exception e) {
             // An exception here would end the subscription, so log it and keep going.
             logger.log(Level.WARNING, "ExplorViz tracing could not handle " + debugEvent.event, e);
@@ -235,6 +244,9 @@ public class TracingService {
         }
         RecordingState recording = currentRecording;
         long threadId = event.thread().uniqueID();
+        if (recording.invalidThreadIds.contains(threadId)) {
+            return;
+        }
         Method method = event.method();
         Deque<ActiveInvocation> stack = recording.spanStacks.computeIfAbsent(threadId, id -> new ArrayDeque<>());
 
@@ -255,7 +267,7 @@ public class TracingService {
 
     /**
      * A selected method returned: the top of the thread's stack must be the same method.
-     * Then pop it and end its span.
+     * Then pop it and end its span. Otherwise the stack is inconsistent (see handleStackMismatch).
      */
     private synchronized void onMethodExit(MethodExitEvent event) {
         if (!isOwnedByCurrentRecording(event.request())) {
@@ -263,13 +275,14 @@ public class TracingService {
         }
         RecordingState recording = currentRecording;
         long threadId = event.thread().uniqueID();
+        if (recording.invalidThreadIds.contains(threadId)) {
+            return;
+        }
         Method method = event.method();
         Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
 
         if (stack == null || stack.isEmpty() || !stack.peek().method.equals(method)) {
-            // M2.4 handles this case completely (stack_mismatch, invalid thread). For now only log it.
-            logger.severe(String.format("ExplorViz tracing: method exit does not match the span stack: "
-                    + "thread=%d, method=%s, stack=%s", threadId, functionName(method), describe(stack)));
+            handleStackMismatch(recording, threadId, method, stack);
             return;
         }
 
@@ -283,6 +296,62 @@ public class TracingService {
 
         logger.fine(String.format("ExplorViz trace EXIT %s thread=%d depth=%d",
                 functionName(method), threadId, stack.size()));
+    }
+
+    /**
+     * The exit does not match the top of the span stack, or the stack is empty. Before M4 this happens
+     * after an exception, because a method that ends with an exception sends no MethodExitEvent.
+     * The stack is not repaired by popping until a matching method is found (with recursion, that could be
+     * a different call). Instead, all spans of the thread are ended as partial, and the thread's later
+     * method events are ignored until it dies or the recording ends.
+     */
+    private void handleStackMismatch(RecordingState recording, long threadId, Method method,
+            Deque<ActiveInvocation> stack) {
+        logger.severe(String.format("ExplorViz tracing: method exit does not match the span stack, "
+                + "the thread is no longer recorded: thread=%d, method=%s, stack=%s",
+                threadId, functionName(method), describe(stack)));
+        endRemainingSpans(recording, threadId, REASON_STACK_MISMATCH);
+        recording.invalidThreadIds.add(threadId);
+    }
+
+    /**
+     * A thread ended. Its span stack is expected to be empty (after M4). Remaining spans are ended
+     * as partial, because their end could not be observed. Then the thread's state is removed.
+     * Thread events do not come from tracing requests, so there is no ownership check.
+     */
+    private synchronized void onThreadDeath(ThreadDeathEvent event) {
+        RecordingState recording = currentRecording;
+        if (recording == null) {
+            return;
+        }
+        long threadId = event.thread().uniqueID();
+        Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
+        if (stack != null && !stack.isEmpty()) {
+            logger.warning(String.format("ExplorViz tracing: thread %d ended with %d open method call(s): %s",
+                    threadId, stack.size(), describe(stack)));
+            endRemainingSpans(recording, threadId, REASON_THREAD_TERMINATED);
+        }
+        recording.spanStacks.remove(threadId);
+        recording.invalidThreadIds.remove(threadId);
+    }
+
+    /**
+     * Ends all spans of a thread (innermost first) with explorviz.partial_end=true and the reason,
+     * at the time of the observation. The status stays UNSET, because the cause is not known.
+     */
+    private static void endRemainingSpans(RecordingState recording, long threadId, String reason) {
+        Deque<ActiveInvocation> stack = recording.spanStacks.remove(threadId);
+        if (stack == null) {
+            return;
+        }
+        while (!stack.isEmpty()) {
+            Span span = stack.pop().span;
+            span.setAttribute(PARTIAL_END, true);
+            span.setAttribute(PARTIAL_END_REASON, reason);
+            span.end();
+            recording.endedSpans++;
+            recording.partialSpans++;
+        }
     }
 
     /**
