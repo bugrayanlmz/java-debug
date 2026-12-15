@@ -1,6 +1,9 @@
 package com.microsoft.java.debug.core.adapter.tracing;
 
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 import com.sun.jdi.request.EventRequest;
@@ -16,7 +19,13 @@ class RecordingState {
     // JDI requests created for this recording, so STOP can remove them.
     final Set<EventRequest> ownedRequests = new LinkedHashSet<>();
 
-    // Later: span stacks per thread (M2).
+    // One span stack per thread (key: ThreadReference.uniqueID()). The top entry is the innermost
+    // method call of the thread that has started but not yet ended.
+    final Map<Long, Deque<ActiveInvocation>> spanStacks = new HashMap<>();
+
+    // Numbers for the log at STOP.
+    long startedSpans = 0;
+    long endedSpans = 0;
 
     RecordingState(long generation, TracingConfiguration configuration) {
         this.generation = generation;

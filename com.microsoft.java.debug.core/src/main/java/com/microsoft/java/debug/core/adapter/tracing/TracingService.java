@@ -1,7 +1,10 @@
 package com.microsoft.java.debug.core.adapter.tracing;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -12,7 +15,6 @@ import com.microsoft.java.debug.core.IDebugSession;
 import com.sun.jdi.Method;
 import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.event.Event;
-import com.sun.jdi.event.LocatableEvent;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.request.EventRequest;
@@ -20,7 +22,9 @@ import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
 import com.sun.jdi.request.MethodExitRequest;
 
-import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.SpanBuilder;
+import io.opentelemetry.context.Context;
 import io.reactivex.disposables.Disposable;
 
 /**
@@ -32,6 +36,11 @@ public class TracingService {
     public static final String TRACING_PROPERTY = "explorviz.tracing";
     /** The recording generation a JDI request belongs to. */
     public static final String GENERATION_PROPERTY = "explorviz.generation";
+
+    /** Java method FQN (package.Class.method); the collector derives the class and file from it. */
+    static final AttributeKey<String> CODE_FUNCTION_NAME = AttributeKey.stringKey("code.function.name");
+    /** false: the method end was observed. true (M2.4/M3): the span had to be ended without it. */
+    static final AttributeKey<Boolean> PARTIAL_END = AttributeKey.booleanKey("explorviz.partial_end");
 
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
 
@@ -79,7 +88,6 @@ public class TracingService {
                 + "requests=%d, service=%s, export=%s",
                 debugRunId, recording.generation, configuration.getIncludes(), configuration.getExcludes(),
                 recording.ownedRequests.size(), telemetrySettings.serviceName, telemetry.getEndpoint()));
-        exportTestSpan(recording);
     }
 
     /**
@@ -92,9 +100,11 @@ public class TracingService {
         }
         currentRecording = null;
         deleteRequests(recording);
-        // Later (M2/M3): finish open spans and flush the OpenTelemetry SDK.
-        logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d",
-                debugRunId, recording.generation));
+        // Later (M3): end the spans that are still open and flush the OpenTelemetry SDK.
+        long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
+        logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, "
+                + "spans started=%d, ended=%d, still open=%d",
+                debugRunId, recording.generation, recording.startedSpans, recording.endedSpans, openSpans));
     }
 
     public synchronized boolean isRecording() {
@@ -127,17 +137,6 @@ public class TracingService {
         if (telemetry == null) {
             telemetry = new TelemetryExporter(telemetrySettings, debugRunId);
         }
-    }
-
-    /**
-     * M2.2: sends one test span to check the export path to the collector.
-     * Removed again when method events create real spans (M2.3).
-     */
-    private void exportTestSpan(RecordingState recording) {
-        Span span = telemetry.getTracer().spanBuilder("explorviz.tracing.test").setNoParent().startSpan();
-        span.setAttribute("explorviz.generation", recording.generation);
-        span.end();
-        telemetry.forceFlush();
     }
 
     // ---- JDI requests ----
@@ -214,11 +213,9 @@ public class TracingService {
         try {
             Event event = debugEvent.event;
             if (event instanceof MethodEntryEvent) {
-                MethodEntryEvent entry = (MethodEntryEvent) event;
-                onMethodEvent(entry, entry.method(), "ENTER");
+                onMethodEntry((MethodEntryEvent) event);
             } else if (event instanceof MethodExitEvent) {
-                MethodExitEvent exit = (MethodExitEvent) event;
-                onMethodEvent(exit, exit.method(), "EXIT");
+                onMethodExit((MethodExitEvent) event);
             }
             // Later: ThreadDeathEvent (M5), VMDeathEvent / VMDisconnectEvent (M3).
         } catch (Exception e) {
@@ -227,14 +224,83 @@ public class TracingService {
         }
     }
 
-    private synchronized void onMethodEvent(LocatableEvent event, Method method, String kind) {
+    /**
+     * A selected method was entered: start a span whose parent is the span on top of the thread's stack
+     * (or a root span if the stack is empty), and push it.
+     * Runs synchronously on the EventHub thread, so the events of a thread are handled in their order.
+     */
+    private synchronized void onMethodEntry(MethodEntryEvent event) {
         if (!isOwnedByCurrentRecording(event.request())) {
             return;
         }
-        // M1: only log the event. M2 will create and finish spans here.
-        logger.info(String.format("ExplorViz trace %s %s.%s thread=%d generation=%d",
-                kind, method.declaringType().name(), method.name(), event.thread().uniqueID(),
-                currentRecording.generation));
+        RecordingState recording = currentRecording;
+        long threadId = event.thread().uniqueID();
+        Method method = event.method();
+        Deque<ActiveInvocation> stack = recording.spanStacks.computeIfAbsent(threadId, id -> new ArrayDeque<>());
+
+        String functionName = functionName(method);
+        // Set the parent explicitly instead of using the adapter thread's OpenTelemetry context.
+        SpanBuilder builder = telemetry.getTracer().spanBuilder(functionName)
+                .setAttribute(CODE_FUNCTION_NAME, functionName);
+        if (stack.isEmpty()) {
+            builder.setNoParent();
+        } else {
+            builder.setParent(Context.root().with(stack.peek().span));
+        }
+        stack.push(new ActiveInvocation(method, builder.startSpan()));
+        recording.startedSpans++;
+
+        logger.fine(String.format("ExplorViz trace ENTER %s thread=%d depth=%d", functionName, threadId, stack.size()));
+    }
+
+    /**
+     * A selected method returned: the top of the thread's stack must be the same method.
+     * Then pop it and end its span.
+     */
+    private synchronized void onMethodExit(MethodExitEvent event) {
+        if (!isOwnedByCurrentRecording(event.request())) {
+            return;
+        }
+        RecordingState recording = currentRecording;
+        long threadId = event.thread().uniqueID();
+        Method method = event.method();
+        Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
+
+        if (stack == null || stack.isEmpty() || !stack.peek().method.equals(method)) {
+            // M2.4 handles this case completely (stack_mismatch, invalid thread). For now only log it.
+            logger.severe(String.format("ExplorViz tracing: method exit does not match the span stack: "
+                    + "thread=%d, method=%s, stack=%s", threadId, functionName(method), describe(stack)));
+            return;
+        }
+
+        ActiveInvocation invocation = stack.pop();
+        invocation.span.setAttribute(PARTIAL_END, false);
+        invocation.span.end();
+        recording.endedSpans++;
+        if (stack.isEmpty()) {
+            recording.spanStacks.remove(threadId);
+        }
+
+        logger.fine(String.format("ExplorViz trace EXIT %s thread=%d depth=%d",
+                functionName(method), threadId, stack.size()));
+    }
+
+    /**
+     * The method name as the collector expects it: package.Class.method.
+     * Nested classes use "." instead of "$" (Outer$Inner becomes Outer.Inner), because the collector
+     * cuts the name at "$".
+     */
+    static String functionName(Method method) {
+        return method.declaringType().name().replace('$', '.') + "." + method.name();
+    }
+
+    private static String describe(Deque<ActiveInvocation> stack) {
+        if (stack == null || stack.isEmpty()) {
+            return "[]";
+        }
+        // Top of the stack first.
+        return stack.stream().map(invocation -> functionName(invocation.method))
+                .collect(Collectors.joining(", ", "[", "]"));
     }
 
     /**
