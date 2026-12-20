@@ -4,10 +4,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
-import java.util.stream.Collectors;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 
 import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.DebugEvent;
@@ -32,6 +33,10 @@ import io.reactivex.disposables.Disposable;
 /**
  * Owns the tracing lifecycle of one debug session.
  * This is the single source of truth for whether tracing is active.
+ *
+ * <p>START/STOP run on the DAP request thread, JDI events on the EventHub thread. {@link #stateLock} and
+ * {@link Lifecycle} coordinate them: while STARTING or STOPPING, only that operation may touch the recording, so it
+ * can do slow work (JDI requests, export) without holding the lock. While RECORDING, every access needs the lock.
  */
 public class TracingService {
     /** Marks a JDI request as created by ExplorViz tracing (not by the normal debugger). */
@@ -50,10 +55,27 @@ public class TracingService {
 
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
 
+    /** The phases of a recording. */
+    private enum Lifecycle {
+        /** No recording. */
+        IDLE,
+        /** start() prepares a recording and is the only one that may access it. Events are ignored. */
+        STARTING,
+        /** Events change the recording (always under stateLock). */
+        RECORDING,
+        /** stop() cleans up and is the only one that may access the recording. Events are ignored. */
+        STOPPING
+    }
+
+    // Guards lifecycle and currentRecording, and the content of the recording while RECORDING.
+    // Never hold it during slow work, because the EventHub thread needs it for every method event.
+    private final Object stateLock = new Object();
+    private Lifecycle lifecycle = Lifecycle.IDLE;
+
     // Session-specific: survives STOP.
     private final IDebugSession debugSession;
     private final String debugRunId;
-    private final TelemetrySettings telemetrySettings;
+    private final Supplier<TelemetryExporter> telemetryFactory;
     private long recordingGenerationCounter = 0;
     private Disposable eventSubscription;
     // OpenTelemetry SDK, created at the first START and kept until the session ends.
@@ -63,59 +85,106 @@ public class TracingService {
     private RecordingState currentRecording;
 
     public TracingService(IDebugSession debugSession, String debugRunId, TelemetrySettings telemetrySettings) {
+        this(debugSession, debugRunId, () -> new TelemetryExporter(
+                telemetrySettings != null ? telemetrySettings : TelemetrySettings.defaults(), debugRunId));
+    }
+
+    /** Lets tests replace the exporter. */
+    TracingService(IDebugSession debugSession, String debugRunId, Supplier<TelemetryExporter> telemetryFactory) {
         this.debugSession = debugSession;
         this.debugRunId = debugRunId;
-        this.telemetrySettings = telemetrySettings != null ? telemetrySettings : TelemetrySettings.defaults();
+        this.telemetryFactory = telemetryFactory;
+        // One subscription for the whole session. Outside of a recording, the events are ignored.
+        this.eventSubscription = debugSession.getEventHub().events()
+                .subscribe(this::onDebugEvent, this::onEventHubError, this::onEventHubCompleted);
     }
 
     /**
      * Starts a new recording with the given filters.
-     * If anything fails, the partly created JDI requests are removed again.
+     * If anything fails, the partly created JDI requests are removed again and the error is thrown.
+     *
+     * @return false if a recording is already running, or is still being started or stopped.
      */
-    public synchronized void start(TracingConfiguration configuration) {
-        if (currentRecording != null) {
-            throw new IllegalStateException("Tracing is already active.");
-        }
-        RecordingState recording = new RecordingState(++recordingGenerationCounter, configuration);
-        try {
-            createTelemetryIfNeeded();
-            subscribeToEventHub();
-            createRequests(recording);
+    public boolean start(TracingConfiguration configuration) {
+        RecordingState recording;
+        synchronized (stateLock) {
+            if (lifecycle != Lifecycle.IDLE) {
+                return false;
+            }
+            lifecycle = Lifecycle.STARTING;
+            recording = new RecordingState(++recordingGenerationCounter, configuration);
             currentRecording = recording;
+        }
+
+        TelemetryExporter exporter;
+        try {
+            exporter = getOrCreateTelemetry();
+            createRequests(recording);
             for (EventRequest request : recording.ownedRequests) {
                 request.enable();
             }
-        } catch (RuntimeException e) {
-            currentRecording = null;
-            deleteRequests(recording);
+        } catch (RuntimeException | Error e) {
+            try {
+                deleteRequests(recording);
+            } finally {
+                becomeIdle();
+            }
             throw e;
+        }
+
+        int requestCount = recording.ownedRequests.size();
+        synchronized (stateLock) {
+            lifecycle = Lifecycle.RECORDING;
         }
         logger.info(String.format("ExplorViz tracing started: debugRunId=%s, generation=%d, includes=%s, excludes=%s, "
                 + "requests=%d, service=%s, export=%s",
                 debugRunId, recording.generation, configuration.getIncludes(), configuration.getExcludes(),
-                recording.ownedRequests.size(), telemetrySettings.serviceName, telemetry.getEndpoint()));
+                requestCount, exporter.getServiceName(), exporter.getEndpoint()));
+        return true;
     }
 
     /**
-     * Stops the current recording and removes its JDI requests. Does nothing when idle.
+     * Stops the current recording and removes its JDI requests.
+     *
+     * @return false if there is no running recording, or if it is already being stopped.
      */
-    public synchronized void stop() {
-        RecordingState recording = currentRecording;
-        if (recording == null) {
-            return;
+    public boolean stop() {
+        RecordingState recording;
+        synchronized (stateLock) {
+            if (lifecycle != Lifecycle.RECORDING) {
+                return false;
+            }
+            // From here on, onDebugEvent() ignores the recording's events.
+            lifecycle = Lifecycle.STOPPING;
+            recording = currentRecording;
         }
-        currentRecording = null;
-        deleteRequests(recording);
-        // Later (M3): end the spans that are still open and flush the OpenTelemetry SDK.
-        long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
-        logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, "
-                + "spans started=%d, ended=%d (partial=%d), still open=%d, invalid threads=%d",
-                debugRunId, recording.generation, recording.startedSpans, recording.endedSpans,
-                recording.partialSpans, openSpans, recording.invalidThreadIds.size()));
+
+        try {
+            deleteRequests(recording);
+            // Later (M3.2): end the spans that are still open and flush the OpenTelemetry SDK.
+            long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
+            logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, "
+                    + "spans started=%d, ended=%d (partial=%d), still open=%d, invalid threads=%d",
+                    debugRunId, recording.generation, recording.startedSpans, recording.endedSpans,
+                    recording.partialSpans, openSpans, recording.invalidThreadIds.size()));
+        } finally {
+            becomeIdle();
+        }
+        return true;
     }
 
-    public synchronized boolean isRecording() {
-        return currentRecording != null;
+    /** Ends STARTING or STOPPING: the recording is gone and a new one may start. */
+    private void becomeIdle() {
+        synchronized (stateLock) {
+            currentRecording = null;
+            lifecycle = Lifecycle.IDLE;
+        }
+    }
+
+    public boolean isRecording() {
+        synchronized (stateLock) {
+            return lifecycle == Lifecycle.RECORDING;
+        }
     }
 
     public String getDebugRunId() {
@@ -124,15 +193,16 @@ public class TracingService {
 
     /**
      * Stops recording and ends the EventHub subscription. Called when the debug session ends or is replaced.
+     * Later (M3.3): also handle a session that ends while a recording is being started or stopped.
      */
-    public synchronized void dispose() {
+    public void dispose() {
         stop();
         if (eventSubscription != null) {
             eventSubscription.dispose();
             eventSubscription = null;
         }
         if (telemetry != null) {
-            // Exports the spans that are still waiting. Complete flushing at STOP comes with M3.
+            // Exports the spans that are still waiting. Flushing at STOP comes with M3.2.
             telemetry.shutdown();
             telemetry = null;
         }
@@ -140,10 +210,11 @@ public class TracingService {
 
     // ---- OpenTelemetry ----
 
-    private void createTelemetryIfNeeded() {
+    private TelemetryExporter getOrCreateTelemetry() {
         if (telemetry == null) {
-            telemetry = new TelemetryExporter(telemetrySettings, debugRunId);
+            telemetry = telemetryFactory.get();
         }
+        return telemetry;
     }
 
     // ---- JDI requests ----
@@ -205,13 +276,6 @@ public class TracingService {
 
     // ---- Events from the EventHub ----
 
-    private void subscribeToEventHub() {
-        if (eventSubscription == null) {
-            eventSubscription = debugSession.getEventHub().events()
-                    .subscribe(this::onDebugEvent, this::onEventHubError, this::onEventHubCompleted);
-        }
-    }
-
     /**
      * Runs on the EventHub thread for every JDI event, also the normal debugger's events.
      * It never changes debugEvent.shouldResume: the EventHub decides when to resume.
@@ -219,17 +283,37 @@ public class TracingService {
     private void onDebugEvent(DebugEvent debugEvent) {
         try {
             Event event = debugEvent.event;
-            if (event instanceof MethodEntryEvent) {
-                onMethodEntry((MethodEntryEvent) event);
-            } else if (event instanceof MethodExitEvent) {
-                onMethodExit((MethodExitEvent) event);
-            } else if (event instanceof ThreadDeathEvent) {
-                onThreadDeath((ThreadDeathEvent) event);
+            if (event instanceof MethodEntryEvent || event instanceof MethodExitEvent
+                    || event instanceof ThreadDeathEvent) {
+                onRecordingEvent(event);
             }
-            // Later: VMDeathEvent / VMDisconnectEvent (M3).
+            // Later (M3.3): VMDeathEvent / VMDisconnectEvent.
         } catch (Exception e) {
             // An exception here would end the subscription, so log it and keep going.
             logger.log(Level.WARNING, "ExplorViz tracing could not handle " + debugEvent.event, e);
+        }
+    }
+
+    /**
+     * Handles an event that can change the recording. The checks and the change are in the same synchronized block,
+     * so STOP cannot come between them.
+     */
+    private void onRecordingEvent(Event event) {
+        synchronized (stateLock) {
+            if (lifecycle != Lifecycle.RECORDING) {
+                return;
+            }
+            RecordingState recording = currentRecording;
+            if (event instanceof ThreadDeathEvent) {
+                // Thread events do not come from tracing requests, so there is no ownership check.
+                onThreadDeath(recording, (ThreadDeathEvent) event);
+            } else if (isOwnedBy(recording, event.request())) {
+                if (event instanceof MethodEntryEvent) {
+                    onMethodEntry(recording, (MethodEntryEvent) event);
+                } else {
+                    onMethodExit(recording, (MethodExitEvent) event);
+                }
+            }
         }
     }
 
@@ -238,11 +322,7 @@ public class TracingService {
      * (or a root span if the stack is empty), and push it.
      * Runs synchronously on the EventHub thread, so the events of a thread are handled in their order.
      */
-    private synchronized void onMethodEntry(MethodEntryEvent event) {
-        if (!isOwnedByCurrentRecording(event.request())) {
-            return;
-        }
-        RecordingState recording = currentRecording;
+    private void onMethodEntry(RecordingState recording, MethodEntryEvent event) {
         long threadId = event.thread().uniqueID();
         if (recording.invalidThreadIds.contains(threadId)) {
             return;
@@ -269,11 +349,7 @@ public class TracingService {
      * A selected method returned: the top of the thread's stack must be the same method.
      * Then pop it and end its span. Otherwise the stack is inconsistent (see handleStackMismatch).
      */
-    private synchronized void onMethodExit(MethodExitEvent event) {
-        if (!isOwnedByCurrentRecording(event.request())) {
-            return;
-        }
-        RecordingState recording = currentRecording;
+    private void onMethodExit(RecordingState recording, MethodExitEvent event) {
         long threadId = event.thread().uniqueID();
         if (recording.invalidThreadIds.contains(threadId)) {
             return;
@@ -317,13 +393,8 @@ public class TracingService {
     /**
      * A thread ended. Its span stack is expected to be empty (after M4). Remaining spans are ended
      * as partial, because their end could not be observed. Then the thread's state is removed.
-     * Thread events do not come from tracing requests, so there is no ownership check.
      */
-    private synchronized void onThreadDeath(ThreadDeathEvent event) {
-        RecordingState recording = currentRecording;
-        if (recording == null) {
-            return;
-        }
+    private void onThreadDeath(RecordingState recording, ThreadDeathEvent event) {
         long threadId = event.thread().uniqueID();
         Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
         if (stack != null && !stack.isEmpty()) {
@@ -373,13 +444,11 @@ public class TracingService {
     }
 
     /**
-     * Accepts an event only if it comes from a request of the current recording.
+     * Accepts an event only if it comes from a request of this recording.
      * Events of the normal debugger and late events of an earlier recording are ignored.
      */
-    private boolean isOwnedByCurrentRecording(EventRequest request) {
-        RecordingState recording = currentRecording;
-        return recording != null
-                && request != null
+    private static boolean isOwnedBy(RecordingState recording, EventRequest request) {
+        return request != null
                 && recording.ownedRequests.contains(request)
                 && Long.valueOf(recording.generation).equals(request.getProperty(GENERATION_PROPERTY));
     }

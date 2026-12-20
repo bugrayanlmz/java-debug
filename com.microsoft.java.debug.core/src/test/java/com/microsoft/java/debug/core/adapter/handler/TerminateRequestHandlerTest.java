@@ -34,6 +34,7 @@ import org.easymock.EasyMockSupport;
 import org.easymock.IMocksControl;
 import org.junit.Test;
 
+import com.microsoft.java.debug.core.EventHub;
 import com.microsoft.java.debug.core.IDebugSession;
 import com.microsoft.java.debug.core.adapter.DebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
@@ -114,6 +115,8 @@ public class TerminateRequestHandlerTest extends EasyMockSupport {
     @Test
     public void terminateAttachShouldBeNoOp() {
         IDebugSession debugSession = createMock(IDebugSession.class);
+        // The tracing service of the session subscribes to its events.
+        expect(debugSession.getEventHub()).andReturn(new EventHub());
         replayAll();
 
         DebugAdapterContext context = new DebugAdapterContext(null, new ProviderContext());

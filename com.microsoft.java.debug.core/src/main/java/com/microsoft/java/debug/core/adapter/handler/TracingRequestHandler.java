@@ -38,8 +38,12 @@ public class TracingRequestHandler implements IDebugRequestHandler {
                 StartTracingArguments args = (StartTracingArguments) arguments;
                 String[] includes = args != null ? args.classIncludeFilters : null;
                 String[] excludes = args != null ? args.classExcludeFilters : null;
-                tracing.start(TracingConfiguration.of(includes, excludes));
+                if (!tracing.start(TracingConfiguration.of(includes, excludes))) {
+                    return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
+                            "Tracing is already active, or the previous recording is still being stopped.");
+                }
             } else {
+                // Without a running recording this does nothing, e.g. if it was stopped a moment ago.
                 tracing.stop();
             }
             return CompletableFuture.completedFuture(response);

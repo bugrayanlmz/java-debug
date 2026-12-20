@@ -34,13 +34,20 @@ final class TelemetryExporter {
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
 
     private final String endpoint;
+    private final String serviceName;
     private final SdkTracerProvider tracerProvider;
     private final Tracer tracer;
     private final AtomicLong exportedSpans = new AtomicLong();
     private final AtomicLong failedSpans = new AtomicLong();
 
     TelemetryExporter(TelemetrySettings settings, String debugRunId) {
+        this(settings, debugRunId, OtlpGrpcSpanExporter.builder().setEndpoint(settings.endpoint).build());
+    }
+
+    /** Lets tests replace the OTLP exporter. */
+    TelemetryExporter(TelemetrySettings settings, String debugRunId, SpanExporter spanExporter) {
         this.endpoint = settings.endpoint;
+        this.serviceName = settings.serviceName;
 
         AttributesBuilder attributes = Attributes.builder().put(SERVICE_NAME, settings.serviceName);
         if (debugRunId != null) {
@@ -49,9 +56,7 @@ final class TelemetryExporter {
         // The default resource already contains telemetry.sdk.language=java, which the collector needs.
         Resource resource = Resource.getDefault().merge(Resource.create(attributes.build()));
 
-        SpanExporter exporter = new ResultCountingExporter(
-                OtlpGrpcSpanExporter.builder().setEndpoint(settings.endpoint).build());
-        BatchSpanProcessorBuilder processor = BatchSpanProcessor.builder(exporter);
+        BatchSpanProcessorBuilder processor = BatchSpanProcessor.builder(new ResultCountingExporter(spanExporter));
         if (settings.maxQueueSize > 0) {
             processor.setMaxQueueSize(settings.maxQueueSize);
         }
@@ -73,6 +78,10 @@ final class TelemetryExporter {
 
     String getEndpoint() {
         return endpoint;
+    }
+
+    String getServiceName() {
+        return serviceName;
     }
 
     /** Asks the SDK to export the finished spans now instead of waiting for the next batch. Does not block. */
