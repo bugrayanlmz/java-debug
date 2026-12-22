@@ -338,11 +338,14 @@ public class Events {
     public static class TracingStateEvent extends DebugEvent {
         public boolean recording;
         public String debugRunId;
+        /** Why the recording ended (same values as explorviz.partial_end_reason), or null if it has started. */
+        public String reason;
 
-        public TracingStateEvent(boolean recording, String debugRunId) {
+        public TracingStateEvent(boolean recording, String debugRunId, String reason) {
             super("tracingState");
             this.recording = recording;
             this.debugRunId = debugRunId;
+            this.reason = reason;
         }
     }
 }

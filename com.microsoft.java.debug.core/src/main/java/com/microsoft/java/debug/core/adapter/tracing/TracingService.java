@@ -64,6 +64,8 @@ public class TracingService {
     /** The connection to the JVM ended without a VMDeathEvent, or the client disconnected. */
     public static final String REASON_VM_DISCONNECTED = "vm_disconnected";
     static final String REASON_EVENT_SUBSCRIPTION_FAILED = "event_subscription_failed";
+    /** The debugger is about to run code of the program, e.g. for a Watch expression or a conditional breakpoint. */
+    public static final String REASON_DEBUGGER_EVALUATION = "debugger_evaluation";
 
     /** The result of {@link #stop()}. Except for NOT_RECORDING, the recording has ended in every case. */
     public enum StopResult {
@@ -75,6 +77,16 @@ public class TracingService {
         EXPORT_INCOMPLETE,
         /** The JDI requests could not be removed. A new recording cannot start in this debug session. */
         CLEANUP_FAILED
+    }
+
+    /** Is told when a recording has started or ended, so the client can show it. */
+    public interface StateListener {
+        /**
+         * Not called when the debug session ends, because then the client resets its state anyway.
+         *
+         * @param reason why the recording ended, or null if it has started.
+         */
+        void onStateChanged(boolean recording, String reason);
     }
 
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
@@ -100,11 +112,17 @@ public class TracingService {
     private Lifecycle lifecycle = Lifecycle.IDLE;
     // Set once, when the debug session ends. No recording can start afterwards.
     private boolean sessionTerminated = false;
+    // Set if the debugger ran code of the program while start() was still working. start() then gives up.
+    private boolean initializationCancelled = false;
+    private String cancellationReason;
 
     // Session-specific: survives STOP.
     private final IDebugSession debugSession;
     private final String debugRunId;
     private final Supplier<TelemetryExporter> telemetryFactory;
+    private final StateListener stateListener;
+    // Keeps the notifications in order, so the last one always has the current state.
+    private final Object notificationLock = new Object();
     private long recordingGenerationCounter = 0;
     private Disposable eventSubscription;
     // Cleans up when the session ends, so the EventHub thread does not have to wait for JDI or the export.
@@ -116,16 +134,19 @@ public class TracingService {
     // Recording-specific: null when idle.
     private RecordingState currentRecording;
 
-    public TracingService(IDebugSession debugSession, String debugRunId, TelemetrySettings telemetrySettings) {
+    public TracingService(IDebugSession debugSession, String debugRunId, TelemetrySettings telemetrySettings,
+            StateListener stateListener) {
         this(debugSession, debugRunId, () -> new TelemetryExporter(
-                telemetrySettings != null ? telemetrySettings : TelemetrySettings.defaults(), debugRunId));
+                telemetrySettings != null ? telemetrySettings : TelemetrySettings.defaults(), debugRunId), stateListener);
     }
 
     /** Lets tests replace the exporter. */
-    TracingService(IDebugSession debugSession, String debugRunId, Supplier<TelemetryExporter> telemetryFactory) {
+    TracingService(IDebugSession debugSession, String debugRunId, Supplier<TelemetryExporter> telemetryFactory,
+            StateListener stateListener) {
         this.debugSession = debugSession;
         this.debugRunId = debugRunId;
         this.telemetryFactory = telemetryFactory;
+        this.stateListener = stateListener;
         // One subscription for the whole session. Outside of a recording, the events are ignored.
         this.eventSubscription = debugSession.getEventHub().events()
                 .subscribe(this::onDebugEvent, this::onEventHubError, this::onEventHubCompleted);
@@ -136,7 +157,8 @@ public class TracingService {
      * If anything fails, the partly created JDI requests are removed again and the error is thrown.
      *
      * @return false if a recording is already running, or is still being started or stopped,
-     *         or if the debug session has ended (also if it ends while the recording is being started).
+     *         or if the debug session has ended (also if it ends while the recording is being started),
+     *         or if stopForDebuggerOperation() cancelled the start.
      */
     public boolean start(TracingConfiguration configuration) {
         RecordingState recording;
@@ -145,6 +167,8 @@ public class TracingService {
                 return false;
             }
             lifecycle = Lifecycle.STARTING;
+            initializationCancelled = false;
+            cancellationReason = null;
             recording = new RecordingState(++recordingGenerationCounter, configuration);
             currentRecording = recording;
         }
@@ -164,21 +188,28 @@ public class TracingService {
 
         int requestCount = recording.ownedRequests.size();
         boolean cancelled;
+        String reason;
         synchronized (stateLock) {
-            cancelled = sessionTerminated;
+            cancelled = sessionTerminated || initializationCancelled;
+            reason = cancellationReason;
             if (!cancelled) {
                 lifecycle = Lifecycle.RECORDING;
             }
         }
         if (cancelled) {
-            // The session ended in the meantime and terminate() left the cleanup to this method.
+            // terminate() or stopForDebuggerOperation() was called in the meantime and left the cleanup to this method.
             finishTransition(recording, deleteRequests(recording));
+            if (reason != null) {
+                logger.info("ExplorViz tracing did not start: " + reason);
+                notifyClient(reason);
+            }
             return false;
         }
         logger.info(String.format("ExplorViz tracing started: debugRunId=%s, generation=%d, includes=%s, excludes=%s, "
                 + "requests=%d, service=%s, export=%s",
                 debugRunId, recording.generation, configuration.getIncludes(), configuration.getExcludes(),
                 requestCount, exporter.getServiceName(), exporter.getEndpoint()));
+        notifyClient(null);
         return true;
     }
 
@@ -195,6 +226,28 @@ public class TracingService {
             recording = beginStopping();
         }
         return cleanUp(recording, REASON_RECORDING_STOPPED);
+    }
+
+    /**
+     * Ends the recording before the debugger runs code of the program or changes its stack. When this method returns,
+     * the cutoff is set and later events are ignored, so the debugger operation can start immediately.
+     * The cleanup runs in the background. Does not block, so it may be called on the EventHub thread.
+     */
+    public void stopForDebuggerOperation(String reason) {
+        RecordingState recording;
+        synchronized (stateLock) {
+            if (lifecycle == Lifecycle.STARTING) {
+                initializationCancelled = true;
+                cancellationReason = reason;
+                return;
+            }
+            if (lifecycle != Lifecycle.RECORDING) {
+                // There is no recording, or it is already being stopped.
+                return;
+            }
+            recording = beginStopping();
+        }
+        runInBackground(() -> cleanUp(recording, reason));
     }
 
     /**
@@ -268,6 +321,7 @@ public class TracingService {
         } finally {
             logStopped(recording, reason, exported);
             finishTransition(recording, requestsDeleted);
+            notifyClient(reason);
         }
         if (!requestsDeleted) {
             return StopResult.CLEANUP_FAILED;
@@ -332,14 +386,31 @@ public class TracingService {
         }
     }
 
+    /** Tells the client the current state. Must not be called with stateLock. */
+    private void notifyClient(String reason) {
+        if (REASON_VM_TERMINATED.equals(reason) || REASON_VM_DISCONNECTED.equals(reason)) {
+            return;
+        }
+        synchronized (notificationLock) {
+            try {
+                stateListener.onStateChanged(isRecording(), reason);
+            } catch (RuntimeException e) {
+                logger.log(Level.WARNING, "ExplorViz tracing could not notify the client", e);
+            }
+        }
+    }
+
     public boolean isRecording() {
         synchronized (stateLock) {
             return lifecycle == Lifecycle.RECORDING;
         }
     }
 
-    public String getDebugRunId() {
-        return debugRunId;
+    /** Returns true if a recording is running or about to start, so code that the debugger runs would end it. */
+    public boolean isRecordingOrStarting() {
+        synchronized (stateLock) {
+            return lifecycle == Lifecycle.RECORDING || lifecycle == Lifecycle.STARTING;
+        }
     }
 
     // ---- OpenTelemetry ----

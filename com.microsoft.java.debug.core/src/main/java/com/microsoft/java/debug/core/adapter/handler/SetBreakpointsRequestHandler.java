@@ -38,6 +38,7 @@ import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.IEvaluationProvider;
 import com.microsoft.java.debug.core.adapter.IHotCodeReplaceProvider;
 import com.microsoft.java.debug.core.adapter.ISourceLookUpProvider;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Arguments;
@@ -202,6 +203,8 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
                     String breakpointName = computeBreakpointName(event.request());
 
                     if (expressionBP != null) {
+                        // Before runAsync: the condition or log message may call methods of the program.
+                        context.stopTracingForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
                         CompletableFuture.runAsync(() -> {
                             engine.evaluateForBreakpoint((IEvaluatableBreakpoint) expressionBP, bpThread).whenComplete((value, ex) -> {
                                 boolean resume = handleEvaluationResult(context, bpThread, (IEvaluatableBreakpoint) expressionBP, value, ex);

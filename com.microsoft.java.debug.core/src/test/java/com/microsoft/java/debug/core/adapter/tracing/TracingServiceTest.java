@@ -10,6 +10,7 @@ import static org.junit.Assert.fail;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,10 +43,11 @@ public class TracingServiceTest {
     private final FakeDebuggee debuggee = new FakeDebuggee();
     private final InMemorySpanExporter exporter = new InMemorySpanExporter();
     private final AtomicInteger createdExporters = new AtomicInteger();
+    private final List<String> notifications = new CopyOnWriteArrayList<>();
     private final TracingService service = new TracingService(debuggee.session(), "run-1", () -> {
         createdExporters.incrementAndGet();
         return new TelemetryExporter(TelemetrySettings.defaults(), "run-1", exporter);
-    });
+    }, (recording, reason) -> notifications.add(recording + ":" + reason));
 
     private final Method outer = FakeDebuggee.method("outer");
     private final Method inner = FakeDebuggee.method("inner");
@@ -246,15 +248,20 @@ public class TracingServiceTest {
     @Test
     public void partialSpansNeverEndBeforeTheyStart() {
         // The spans often start in the same millisecond as the cutoff.
-        for (int round = 0; round < 200; round++) {
-            exporter.spans.clear();
+        int rounds = 200;
+        for (int round = 0; round < rounds; round++) {
             assertTrue(service.start(CONFIGURATION));
             debuggee.enter(MAIN, outer);
             debuggee.enter(MAIN, inner);
             assertEquals(StopResult.STOPPED, service.stop());
-
-            SpanData innerSpan = exporter.spans.get(0);
-            SpanData outerSpan = exporter.spans.get(1);
+        }
+        // Check at the end: if two flushes follow each other within microseconds, OpenTelemetry can answer the
+        // second one with the result of the first one, and the spans arrive a little later.
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals(2 * rounds, spans.size());
+        for (int i = 0; i < spans.size(); i += 2) {
+            SpanData innerSpan = spans.get(i);
+            SpanData outerSpan = spans.get(i + 1);
             assertTrue(innerSpan.getEndEpochNanos() >= innerSpan.getStartEpochNanos());
             assertEquals(outerSpan.getEndEpochNanos(), innerSpan.getEndEpochNanos());
         }
@@ -458,7 +465,7 @@ public class TracingServiceTest {
                 FakeDebuggee jvm = new FakeDebuggee();
                 InMemorySpanExporter spans = new InMemorySpanExporter();
                 TracingService session = new TracingService(jvm.session(), "run", () ->
-                        new TelemetryExporter(TelemetrySettings.defaults(), "run", spans));
+                        new TelemetryExporter(TelemetrySettings.defaults(), "run", spans), (recording, reason) -> { });
                 assertTrue(session.start(CONFIGURATION));
                 jvm.enter(MAIN, outer);
                 CountDownLatch go = new CountDownLatch(1);
@@ -481,9 +488,139 @@ public class TracingServiceTest {
                 assertEquals("The span is exported exactly once.", 1, spans.spans.size());
                 assertFalse(jvm.events.hasObservers());
             }
+            // The SDK logs this line at the end of its shutdown, which can be a little later.
+            long deadline = System.currentTimeMillis() + 5000;
+            while (shutdowns.get() < rounds && System.currentTimeMillis() < deadline) {
+                sleep(1);
+            }
             assertEquals(rounds, shutdowns.get());
         } finally {
             logger.setFilter(previousFilter);
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void debuggerOperationSetsTheCutoffWithoutWaitingForTheCleanup() {
+        CountDownLatch cleanupRunning = new CountDownLatch(1);
+        CountDownLatch finishCleanup = new CountDownLatch(1);
+        AtomicReference<Thread> cleanupThread = new AtomicReference<>();
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.beforeDelete = () -> {
+            cleanupThread.set(Thread.currentThread());
+            cleanupRunning.countDown();
+            awaitLatch(finishCleanup);
+        };
+
+        service.stopForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
+        long afterCutoff = System.currentTimeMillis();
+        assertFalse("Stopped before the call returns.", service.isRecording());
+        // The debugger now calls inner(). It must not become a span.
+        debuggee.enter(MAIN, inner);
+        debuggee.exit(MAIN, inner);
+        awaitLatch(cleanupRunning);
+        assertNotSame(Thread.currentThread(), cleanupThread.get());
+        // More evaluations and a STOP at the same time do not start another cleanup.
+        service.stopForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
+        assertEquals(StopResult.NOT_RECORDING, service.stop());
+        assertEquals("The client is told when the cleanup is done.", 1, notifications.size());
+
+        sleep(20);
+        finishCleanup.countDown();
+        awaitNotifications(2);
+        assertEquals("[true:null, false:debugger_evaluation]", notifications.toString());
+        assertEquals(1, exporter.spans.size());
+        assertPartial(exporter.spans.get(0), "debugger_evaluation");
+        // The cleanup took at least 20 ms longer. (+1: a span may start later within the millisecond of the cutoff.)
+        assertTrue(exporter.spans.get(0).getEndEpochNanos() <= TimeUnit.MILLISECONDS.toNanos(afterCutoff + 1));
+        assertTrue(debuggee.requestsNow().isEmpty());
+        // The session goes on, so the next recording can start.
+        assertTrue(service.start(CONFIGURATION));
+        assertEquals(2L, generationOfActiveRequests());
+        assertEquals(1, createdExporters.get());
+    }
+
+    @Test(timeout = 10000)
+    public void debuggerOperationDuringStartCancelsOnlyThisStart() throws Exception {
+        CountDownLatch startRunning = new CountDownLatch(1);
+        CountDownLatch finishStart = new CountDownLatch(1);
+        debuggee.beforeCreate = () -> {
+            startRunning.countDown();
+            awaitLatch(finishStart);
+        };
+        CompletableFuture<Boolean> start = CompletableFuture.supplyAsync(() -> service.start(CONFIGURATION));
+        awaitLatch(startRunning);
+        assertTrue(service.isRecordingOrStarting());
+        service.stopForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
+
+        finishStart.countDown();
+        assertFalse(start.get(5, TimeUnit.SECONDS));
+        assertFalse(service.isRecordingOrStarting());
+        assertTrue(debuggee.requestsNow().isEmpty());
+        assertEquals("[false:debugger_evaluation]", notifications.toString());
+        assertTrue("The flag must not affect the next START.", service.start(CONFIGURATION));
+    }
+
+    @Test
+    public void debuggerOperationWithoutARecordingDoesNothing() {
+        service.stopForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
+        assertTrue(notifications.isEmpty());
+        assertTrue(service.start(CONFIGURATION));
+    }
+
+    @Test(timeout = 10000)
+    public void sessionEndDuringTheCleanupOfADebuggerOperationReleasesTheResources() throws Exception {
+        CountDownLatch cleanupRunning = new CountDownLatch(1);
+        CountDownLatch finishCleanup = new CountDownLatch(1);
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.beforeDelete = () -> {
+            cleanupRunning.countDown();
+            awaitLatch(finishCleanup);
+        };
+        service.stopForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
+        awaitLatch(cleanupRunning);
+        debuggee.vmDeath();
+        finishCleanup.countDown();
+        assertPartial(onlySpanAfterSessionEnd(), "debugger_evaluation");
+        assertReleased();
+    }
+
+    @Test(timeout = 30000)
+    public void stopAndDebuggerOperationsAtTheSameTimeNotifyOnce() throws Exception {
+        for (int round = 1; round <= 200; round++) {
+            assertTrue(service.start(CONFIGURATION));
+            CountDownLatch go = new CountDownLatch(1);
+            CompletableFuture<Void> evaluation = CompletableFuture.runAsync(() -> {
+                awaitLatch(go);
+                service.stopForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
+            });
+            CompletableFuture<Void> stop = CompletableFuture.runAsync(() -> {
+                awaitLatch(go);
+                service.stop();
+            });
+            go.countDown();
+            CompletableFuture.allOf(evaluation, stop).get(5, TimeUnit.SECONDS);
+            awaitNotifications(2 * round);
+            assertEquals("true:null", notifications.get(2 * round - 2));
+            assertTrue(notifications.get(2 * round - 1).startsWith("false:"));
+        }
+        assertEquals(400, notifications.size());
+    }
+
+    @Test
+    public void clientIsToldTheReasonOfAStopButNotOfTheSessionEnd() {
+        assertTrue(service.start(CONFIGURATION));
+        assertEquals(StopResult.STOPPED, service.stop());
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.vmDeath();
+        allSpansAfterSessionEnd();
+        assertEquals("[true:null, false:recording_stopped, true:null]", notifications.toString());
+    }
+
+    private void awaitNotifications(int count) {
+        while (notifications.size() < count) {
+            sleep(1);
         }
     }
 

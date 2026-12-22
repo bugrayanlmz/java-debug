@@ -10,12 +10,12 @@ import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.tracing.TracingConfiguration;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService;
-import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Arguments;
 import com.microsoft.java.debug.core.protocol.Requests.Command;
 import com.microsoft.java.debug.core.protocol.Requests.StartTracingArguments;
 
+/** START and STOP from the client. The tracing service reports the new state with a TracingStateEvent. */
 public class TracingRequestHandler implements IDebugRequestHandler {
 
     @Override
@@ -41,7 +41,7 @@ public class TracingRequestHandler implements IDebugRequestHandler {
                 if (!tracing.start(TracingConfiguration.of(includes, excludes))) {
                     return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
                             "Tracing is already active, the previous recording is still being stopped, "
-                                    + "or the debug session has ended.");
+                                    + "the debugger ran code of the program, or the debug session has ended.");
                 }
             } else {
                 switch (tracing.stop()) {
@@ -61,9 +61,6 @@ public class TracingRequestHandler implements IDebugRequestHandler {
             return CompletableFuture.completedFuture(response);
         } catch (Exception e) {
             return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE, e);
-        } finally {
-            context.getProtocolServer().sendEvent(
-                    new Events.TracingStateEvent(tracing.isRecording(), tracing.getDebugRunId()));
         }
     }
 }

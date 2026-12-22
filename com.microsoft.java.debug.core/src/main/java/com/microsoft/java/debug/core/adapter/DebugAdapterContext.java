@@ -24,6 +24,7 @@ import com.microsoft.java.debug.core.IDebugSession;
 import com.microsoft.java.debug.core.DebugSettings.AsyncMode;
 import com.microsoft.java.debug.core.adapter.variables.IVariableFormatter;
 import com.microsoft.java.debug.core.adapter.variables.VariableFormatterFactory;
+import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Requests.StepFilters;
 import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
@@ -375,7 +376,8 @@ public class DebugAdapterContext implements IDebugAdapterContext {
         if (session != null) {
             String debugRunId = tracingLaunchSettings != null ? tracingLaunchSettings.debugRunId : null;
             TelemetrySettings telemetry = tracingLaunchSettings != null ? tracingLaunchSettings.telemetry : null;
-            tracingService = new TracingService(session, debugRunId, telemetry);
+            tracingService = new TracingService(session, debugRunId, telemetry, (recording, reason) ->
+                    server.sendEvent(new Events.TracingStateEvent(recording, debugRunId, reason)));
         }
     }
 

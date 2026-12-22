@@ -61,6 +61,7 @@ import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IEvaluationProvider;
 import com.microsoft.java.debug.core.adapter.ISourceLookUpProvider;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.plugin.internal.JdtSourceLookUpProvider;
 import com.microsoft.java.debug.plugin.internal.JdtUtils;
 import com.sun.jdi.ObjectReference;
@@ -118,6 +119,7 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
 
     @Override
     public CompletableFuture<Value> evaluate(String expression, ObjectReference thisContext, ThreadReference thread) {
+        stopTracing();
         CompletableFuture<Value> completableFuture = new CompletableFuture<>();
         try  {
             ensureDebugTarget(thisContext.virtualMachine(), thisContext.type().name());
@@ -134,6 +136,7 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
     }
 
     private CompletableFuture<Value> evaluate(String expression, ThreadReference thread, int depth, IEvaluatableBreakpoint breakpoint) {
+        stopTracing();
         CompletableFuture<Value> completableFuture = new CompletableFuture<>();
         try  {
             StackFrame sf = thread.frame(depth);
@@ -190,6 +193,7 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
     @Override
     public CompletableFuture<Value> invokeMethod(ObjectReference thisContext, String methodName, String methodSignature,
             Value[] args, ThreadReference thread, boolean invokeSuper) {
+        stopTracing();
         CompletableFuture<Value> completableFuture = new CompletableFuture<>();
         try  {
             ensureDebugTarget(thisContext.virtualMachine(), thisContext.type().name());
@@ -213,6 +217,14 @@ public class JdtEvaluationProvider implements IEvaluationProvider {
             completableFuture.completeExceptionally(ex);
             return completableFuture;
         }
+    }
+
+    /**
+     * ExplorViz: every evaluation goes through this class, so this also covers callers that did not stop the
+     * recording themselves.
+     */
+    private void stopTracing() {
+        context.stopTracingForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
     }
 
     private String logMessageToExpression(String logMessage) {

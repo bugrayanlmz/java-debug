@@ -427,12 +427,14 @@ public class VariablesRequestHandler implements IDebugRequestHandler {
 
     private boolean supportsLogicStructureView(IDebugAdapterContext context) {
         return (!useAsyncJDWP(context) || context.getJDWPLatency() <= USABLE_JDWP_LATENCY)
-            && DebugSettings.getCurrent().showLogicalStructure;
+            && DebugSettings.getCurrent().showLogicalStructure
+            && context.allowsAutomaticEvaluation();
     }
 
     private boolean supportsToStringView(IDebugAdapterContext context) {
         return (!useAsyncJDWP(context) || context.getJDWPLatency() <= USABLE_JDWP_LATENCY)
-            && DebugSettings.getCurrent().showToString;
+            && DebugSettings.getCurrent().showToString
+            && context.allowsAutomaticEvaluation();
     }
 
     private boolean useAsyncJDWP(IDebugAdapterContext context) {

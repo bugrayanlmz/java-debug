@@ -30,6 +30,7 @@ import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.IEvaluationProvider;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.adapter.variables.IVariableFormatter;
 import com.microsoft.java.debug.core.adapter.variables.JavaLogicalStructure;
 import com.microsoft.java.debug.core.adapter.variables.JavaLogicalStructureManager;
@@ -84,6 +85,8 @@ public class EvaluateRequestHandler implements IDebugRequestHandler {
                     ErrorCode.EVALUATE_NOT_SUSPENDED_THREAD));
         }
 
+        // Watch, hover and Debug Console. The expression may call methods of the program.
+        context.stopTracingForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
         return CompletableFuture.supplyAsync(() -> {
             IEvaluationProvider engine = context.getProvider(IEvaluationProvider.class);
             try {

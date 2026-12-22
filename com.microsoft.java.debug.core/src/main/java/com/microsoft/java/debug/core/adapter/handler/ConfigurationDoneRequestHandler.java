@@ -93,8 +93,6 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
             context.getProtocolServer().sendEvent(Events.OutputEvent.createConsoleOutput(
                     "ExplorViz tracing could not start: " + e.getMessage() + System.lineSeparator()));
         }
-        context.getProtocolServer().sendEvent(
-                new Events.TracingStateEvent(tracing.isRecording(), tracing.getDebugRunId()));
     }
 
     private void handleDebugEvent(DebugEvent debugEvent, IDebugSession debugSession, IDebugAdapterContext context) {

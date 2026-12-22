@@ -26,6 +26,7 @@ import com.microsoft.java.debug.core.adapter.AdapterUtils;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Arguments;
 import com.microsoft.java.debug.core.protocol.Requests.Command;
@@ -78,6 +79,7 @@ public class ExceptionInfoRequestHandler implements IDebugRequestHandler {
         String typeName = jdiException.exception.type().name();
         String exceptionToString = typeName;
         if (toStringMethod != null) {
+            context.stopTracingForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
             try {
                 Value returnValue = jdiException.exception.invokeMethod(thread, toStringMethod, Collections.EMPTY_LIST, ObjectReference.INVOKE_SINGLE_THREADED);
                 exceptionToString = returnValue.toString();

@@ -135,6 +135,27 @@ public interface IDebugAdapterContext {
 
     TracingService getTracingService();
 
+    /**
+     * ExplorViz: call this before the debugger runs code of the debugged program or changes its stack.
+     * A running recording ends first, because the trace must only show what the program does by itself.
+     */
+    default void stopTracingForDebuggerOperation(String reason) {
+        TracingService tracing = getTracingService();
+        if (tracing != null) {
+            tracing.stopForDebuggerOperation(reason);
+        }
+    }
+
+    /**
+     * ExplorViz: whether the debugger may run code of the program only to display a variable, e.g. List.size().
+     * This happens at every breakpoint without an action of the user, so it is turned off during a recording.
+     * Otherwise, an ordinary breakpoint could end the recording.
+     */
+    default boolean allowsAutomaticEvaluation() {
+        TracingService tracing = getTracingService();
+        return tracing == null || !tracing.isRecordingOrStarting();
+    }
+
     void setTracingLaunchSettings(TracingLaunchSettings settings);
 
     TracingLaunchSettings getTracingLaunchSettings();

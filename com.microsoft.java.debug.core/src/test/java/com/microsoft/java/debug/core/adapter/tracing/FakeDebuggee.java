@@ -132,7 +132,7 @@ class FakeDebuggee {
         return new ArrayList<>(activeRequests);
     }
 
-    private static <T> T fake(Class<T> type, InvocationHandler handler) {
+    static <T> T fake(Class<T> type, InvocationHandler handler) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
             switch (method.getName()) {
                 case "equals":

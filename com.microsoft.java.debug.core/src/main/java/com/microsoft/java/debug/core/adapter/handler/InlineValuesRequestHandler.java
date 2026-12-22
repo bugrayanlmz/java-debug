@@ -54,6 +54,8 @@ import org.apache.commons.lang3.math.NumberUtils;
 
 public class InlineValuesRequestHandler implements IDebugRequestHandler {
     protected static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
+    /** ExplorViz: shown during a recording for fields that need an evaluation, e.g. inherited fields. */
+    private static final String NOT_EVALUATED = "<not evaluated while recording>";
 
     @Override
     public List<Command> getTargetCommands() {
@@ -116,6 +118,10 @@ public class InlineValuesRequestHandler implements IDebugRequestHandler {
         IEvaluationProvider evaluationEngine = context.getProvider(IEvaluationProvider.class);
         for (int i = 0; i < variableCount; i++) {
             if (values[i] == null) {
+                if (!context.allowsAutomaticEvaluation()) {
+                    // Without a value, VS Code would send an evaluate request, and this would end the recording.
+                    result[i] = new Types.Variable(inlineVariables[i].expression, NOT_EVALUATED);
+                }
                 continue;
             }
 
@@ -130,7 +136,8 @@ public class InlineValuesRequestHandler implements IDebugRequestHandler {
             Value sizeValue = null;
             if (value instanceof ArrayReference) {
                 indexedVariables = ((ArrayReference) value).length();
-            } else if (value instanceof ObjectReference && DebugSettings.getCurrent().showLogicalStructure && evaluationEngine != null) {
+            } else if (value instanceof ObjectReference && DebugSettings.getCurrent().showLogicalStructure && evaluationEngine != null
+                    && context.allowsAutomaticEvaluation()) {
                 try {
                     JavaLogicalStructure structure = JavaLogicalStructureManager.getLogicalStructure((ObjectReference) value);
                     if (structure != null && structure.getSizeExpression() != null) {
@@ -150,7 +157,7 @@ public class InlineValuesRequestHandler implements IDebugRequestHandler {
             String detailsValue = null;
             if (sizeValue != null) {
                 detailsValue = "size=" + variableFormatter.valueToString(sizeValue, formatterOptions);
-            } else if (DebugSettings.getCurrent().showToString) {
+            } else if (DebugSettings.getCurrent().showToString && context.allowsAutomaticEvaluation()) {
                 detailsValue = VariableDetailUtils.formatDetailsValue(value, frame.thread(), variableFormatter, formatterOptions, evaluationEngine);
             }
 
