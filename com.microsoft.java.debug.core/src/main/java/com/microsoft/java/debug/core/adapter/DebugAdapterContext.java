@@ -237,7 +237,7 @@ public class DebugAdapterContext implements IDebugAdapterContext {
     @Override
     public void setVmTerminated() {
         vmTerminated = true;
-        disposeTracingService();
+        terminateTracingService();
     }
 
     @Override
@@ -371,7 +371,7 @@ public class DebugAdapterContext implements IDebugAdapterContext {
      * whether or not recording from launch is selected.
      */
     private synchronized void replaceTracingService(IDebugSession session) {
-        disposeTracingService();
+        terminateTracingService();
         if (session != null) {
             String debugRunId = tracingLaunchSettings != null ? tracingLaunchSettings.debugRunId : null;
             TelemetrySettings telemetry = tracingLaunchSettings != null ? tracingLaunchSettings.telemetry : null;
@@ -379,9 +379,10 @@ public class DebugAdapterContext implements IDebugAdapterContext {
         }
     }
 
-    private synchronized void disposeTracingService() {
+    private synchronized void terminateTracingService() {
         if (tracingService != null) {
-            tracingService.dispose();
+            // If the JVM has ended, the service already knows it from the VMDeathEvent and this has no effect.
+            tracingService.terminate(TracingService.REASON_VM_DISCONNECTED);
             tracingService = null;
         }
     }

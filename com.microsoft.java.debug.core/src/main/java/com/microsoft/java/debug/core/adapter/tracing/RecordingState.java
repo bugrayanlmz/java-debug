@@ -31,6 +31,9 @@ class RecordingState {
     // When the recording ended (epoch milliseconds). Set once, at the change to STOPPING.
     long cutoffMillis;
 
+    // The JDI requests could not be deleted, so no new recording can start (guarded by TracingService.stateLock).
+    boolean cleanupFailed;
+
     // The exporter's failed spans before this recording, to see at STOP if a span of this recording failed.
     long failedSpansAtStart;
 

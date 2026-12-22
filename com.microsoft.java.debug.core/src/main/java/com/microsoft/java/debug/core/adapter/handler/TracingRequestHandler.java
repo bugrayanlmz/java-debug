@@ -40,7 +40,8 @@ public class TracingRequestHandler implements IDebugRequestHandler {
                 String[] excludes = args != null ? args.classExcludeFilters : null;
                 if (!tracing.start(TracingConfiguration.of(includes, excludes))) {
                     return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
-                            "Tracing is already active, or the previous recording is still being stopped.");
+                            "Tracing is already active, the previous recording is still being stopped, "
+                                    + "or the debug session has ended.");
                 }
             } else {
                 switch (tracing.stop()) {

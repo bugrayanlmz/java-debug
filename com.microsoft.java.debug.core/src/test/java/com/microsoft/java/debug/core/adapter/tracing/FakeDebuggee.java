@@ -20,6 +20,8 @@ import com.sun.jdi.event.Event;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.ThreadDeathEvent;
+import com.sun.jdi.event.VMDeathEvent;
+import com.sun.jdi.event.VMDisconnectEvent;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
@@ -89,6 +91,14 @@ class FakeDebuggee {
 
     void threadDeath(long threadId) {
         send(event(ThreadDeathEvent.class, null, threadId, null));
+    }
+
+    void vmDeath() {
+        send(event(VMDeathEvent.class, null, 0, null));
+    }
+
+    void vmDisconnect() {
+        send(event(VMDisconnectEvent.class, null, 0, null));
     }
 
     void send(Event event) {

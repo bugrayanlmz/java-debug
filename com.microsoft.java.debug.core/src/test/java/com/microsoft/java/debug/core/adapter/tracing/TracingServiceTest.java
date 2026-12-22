@@ -3,6 +3,7 @@ package com.microsoft.java.debug.core.adapter.tracing;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -13,13 +14,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Filter;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Test;
 
+import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService.StopResult;
 import com.sun.jdi.Method;
+import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.MethodEntryRequest;
@@ -47,7 +53,7 @@ public class TracingServiceTest {
     @After
     public void tearDown() {
         debuggee.beforeDelete = () -> { };
-        service.dispose();
+        service.terminate(TracingService.REASON_VM_DISCONNECTED);
     }
 
     @Test
@@ -61,7 +67,7 @@ public class TracingServiceTest {
         assertEquals(StopResult.STOPPED, service.stop());
         assertFalse(service.isRecording());
 
-        List<SpanData> spans = allSpansAfterDispose();
+        List<SpanData> spans = allSpansAfterSessionEnd();
         assertEquals(2, spans.size());
         SpanData innerSpan = spans.get(0);
         SpanData outerSpan = spans.get(1);
@@ -87,7 +93,7 @@ public class TracingServiceTest {
         debuggee.exit(MAIN, inner);
         assertEquals(StopResult.STOPPED, service.stop());
 
-        assertEquals("demo.Demo.inner", names(allSpansAfterDispose()));
+        assertEquals("demo.Demo.inner", names(allSpansAfterSessionEnd()));
     }
 
     @Test
@@ -298,13 +304,198 @@ public class TracingServiceTest {
         assertFalse(service.start(CONFIGURATION));
     }
 
-    @Test
-    public void openSpansAreExportedWhenTheSessionEnds() {
+    @Test(timeout = 10000)
+    public void vmDeathEndsTheRecordingOnce() {
         assertTrue(service.start(CONFIGURATION));
         debuggee.enter(MAIN, outer);
-        List<SpanData> spans = allSpansAfterDispose();
-        assertEquals(1, spans.size());
+        debuggee.enter(MAIN, inner);
+        // The usual order at the end of a program.
+        debuggee.vmDeath();
+        assertFalse(service.isRecording());
+        debuggee.vmDisconnect();
+        debuggee.events.onError(new VMDisconnectedException());
+
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals(2, spans.size());
         assertPartial(spans.get(0), "vm_terminated");
+        assertPartial(spans.get(1), "vm_terminated");
+        assertEquals(spans.get(0).getEndEpochNanos(), spans.get(1).getEndEpochNanos());
+        assertFalse("The session has ended.", service.start(CONFIGURATION));
+    }
+
+    @Test(timeout = 10000)
+    public void lostConnectionEndsTheRecording() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.vmDisconnect();
+        assertPartial(onlySpanAfterSessionEnd(), "vm_disconnected");
+    }
+
+    @Test(timeout = 10000)
+    public void endOfTheEventHubEndsTheRecording() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.events.onError(new VMDisconnectedException());
+        assertPartial(onlySpanAfterSessionEnd(), "vm_disconnected");
+    }
+
+    @Test(timeout = 10000)
+    public void failedEventSubscriptionEndsTheRecording() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.events.onError(new IllegalStateException("subscriber failed"));
+        assertPartial(onlySpanAfterSessionEnd(), "event_subscription_failed");
+        assertFalse("Without events, a new recording would stay empty.", service.start(CONFIGURATION));
+    }
+
+    @Test(timeout = 10000)
+    public void sessionEndDoesNotBlockTheEventHub() {
+        CountDownLatch cleanupRunning = new CountDownLatch(1);
+        CountDownLatch finishCleanup = new CountDownLatch(1);
+        AtomicReference<Thread> cleanupThread = new AtomicReference<>();
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.beforeDelete = () -> {
+            cleanupThread.set(Thread.currentThread());
+            cleanupRunning.countDown();
+            awaitLatch(finishCleanup);
+        };
+
+        // This thread plays the EventHub. It returns although the cleanup cannot finish yet.
+        debuggee.vmDeath();
+        awaitLatch(cleanupRunning);
+        assertNotSame(Thread.currentThread(), cleanupThread.get());
+        assertTrue(cleanupThread.get().isDaemon());
+        assertEquals("The SDK must stay open until the cleanup is done.", 1, exporter.shutdown.getCount());
+
+        finishCleanup.countDown();
+        assertPartial(onlySpanAfterSessionEnd(), "vm_terminated");
+    }
+
+    @Test(timeout = 10000)
+    public void sessionEndDuringStopLetsStopFinish() throws Exception {
+        CountDownLatch cleanupRunning = new CountDownLatch(1);
+        CountDownLatch finishCleanup = new CountDownLatch(1);
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.beforeDelete = () -> {
+            cleanupRunning.countDown();
+            awaitLatch(finishCleanup);
+        };
+        CompletableFuture<StopResult> stop = CompletableFuture.supplyAsync(service::stop);
+        awaitLatch(cleanupRunning);
+        debuggee.vmDeath();
+        assertFalse(exporter.shutdown.await(50, TimeUnit.MILLISECONDS));
+
+        finishCleanup.countDown();
+        assertEquals(StopResult.STOPPED, stop.get(5, TimeUnit.SECONDS));
+        assertPartial(onlySpanAfterSessionEnd(), "recording_stopped");
+    }
+
+    @Test(timeout = 10000)
+    public void sessionEndDuringStartCancelsTheStart() throws Exception {
+        CountDownLatch startRunning = new CountDownLatch(1);
+        CountDownLatch finishStart = new CountDownLatch(1);
+        debuggee.beforeCreate = () -> {
+            startRunning.countDown();
+            awaitLatch(finishStart);
+        };
+        CompletableFuture<Boolean> start = CompletableFuture.supplyAsync(() -> service.start(CONFIGURATION));
+        awaitLatch(startRunning);
+        debuggee.vmDeath();
+
+        finishStart.countDown();
+        assertFalse(start.get(5, TimeUnit.SECONDS));
+        assertFalse(service.isRecording());
+        assertTrue(debuggee.requestsNow().isEmpty());
+        awaitLatch(exporter.shutdown);
+        assertReleased();
+    }
+
+    @Test(timeout = 10000)
+    public void sessionEndWithoutARecordingReleasesTheResources() throws Exception {
+        service.terminate(TracingService.REASON_VM_DISCONNECTED);
+        assertReleased();
+        assertEquals("The SDK is only created at START.", 0, createdExporters.get());
+    }
+
+    @Test(timeout = 10000)
+    public void sessionEndAfterAFailedCleanupReleasesTheResources() throws Exception {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.beforeDelete = () -> {
+            throw new IllegalStateException("cannot delete");
+        };
+        assertEquals(StopResult.CLEANUP_FAILED, service.stop());
+        debuggee.vmDeath();
+        awaitLatch(exporter.shutdown);
+        assertReleased();
+    }
+
+    @Test(timeout = 10000)
+    public void cleanupRunsEvenIfTheExecutorRejectsIt() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        service.cleanupExecutor.shutdown();
+        debuggee.vmDeath();
+        assertPartial(onlySpanAfterSessionEnd(), "vm_terminated");
+    }
+
+    @Test(timeout = 30000)
+    public void stopAndSessionEndAtTheSameTimeReleaseTheResourcesOnce() throws Exception {
+        AtomicInteger shutdowns = new AtomicInteger();
+        Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
+        Filter countShutdowns = record -> {
+            if (record.getMessage().contains("exporter shut down")) {
+                shutdowns.incrementAndGet();
+            }
+            return false;
+        };
+        Filter previousFilter = logger.getFilter();
+        logger.setFilter(countShutdowns);
+        try {
+            int rounds = 200;
+            for (int round = 0; round < rounds; round++) {
+                FakeDebuggee jvm = new FakeDebuggee();
+                InMemorySpanExporter spans = new InMemorySpanExporter();
+                TracingService session = new TracingService(jvm.session(), "run", () ->
+                        new TelemetryExporter(TelemetrySettings.defaults(), "run", spans));
+                assertTrue(session.start(CONFIGURATION));
+                jvm.enter(MAIN, outer);
+                CountDownLatch go = new CountDownLatch(1);
+                CompletableFuture<StopResult> stop = CompletableFuture.supplyAsync(() -> {
+                    awaitLatch(go);
+                    return session.stop();
+                });
+                CompletableFuture<Void> death = CompletableFuture.runAsync(() -> {
+                    awaitLatch(go);
+                    jvm.vmDeath();
+                });
+                CompletableFuture<Void> disconnect = CompletableFuture.runAsync(() -> {
+                    awaitLatch(go);
+                    session.terminate(TracingService.REASON_VM_DISCONNECTED);
+                });
+                go.countDown();
+                CompletableFuture.allOf(stop, death, disconnect).get(5, TimeUnit.SECONDS);
+                assertTrue(session.cleanupExecutor.awaitTermination(5, TimeUnit.SECONDS));
+                awaitLatch(spans.shutdown);
+                assertEquals("The span is exported exactly once.", 1, spans.spans.size());
+                assertFalse(jvm.events.hasObservers());
+            }
+            assertEquals(rounds, shutdowns.get());
+        } finally {
+            logger.setFilter(previousFilter);
+        }
+    }
+
+    private void assertReleased() throws InterruptedException {
+        assertTrue(service.cleanupExecutor.awaitTermination(5, TimeUnit.SECONDS));
+        assertFalse("The EventHub subscription must be gone.", debuggee.events.hasObservers());
+    }
+
+    private SpanData onlySpanAfterSessionEnd() {
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals(1, spans.size());
+        return spans.get(0);
     }
 
     private static void assertPartial(SpanData span, String reason) {
@@ -330,9 +521,9 @@ public class TracingServiceTest {
         return (Long) generation;
     }
 
-    /** Ends the session and waits until the SDK has exported everything in the background. */
-    private List<SpanData> allSpansAfterDispose() {
-        service.dispose();
+    /** Ends the session (if it has not ended yet) and waits until everything is exported in the background. */
+    private List<SpanData> allSpansAfterSessionEnd() {
+        service.terminate(TracingService.REASON_VM_DISCONNECTED);
         awaitLatch(exporter.shutdown);
         return exporter.spans;
     }

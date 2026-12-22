@@ -4,6 +4,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -20,6 +23,8 @@ import com.sun.jdi.event.Event;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.ThreadDeathEvent;
+import com.sun.jdi.event.VMDeathEvent;
+import com.sun.jdi.event.VMDisconnectEvent;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
@@ -56,6 +61,9 @@ public class TracingService {
     static final String REASON_THREAD_TERMINATED = "thread_terminated";
     static final String REASON_RECORDING_STOPPED = "recording_stopped";
     static final String REASON_VM_TERMINATED = "vm_terminated";
+    /** The connection to the JVM ended without a VMDeathEvent, or the client disconnected. */
+    public static final String REASON_VM_DISCONNECTED = "vm_disconnected";
+    static final String REASON_EVENT_SUBSCRIPTION_FAILED = "event_subscription_failed";
 
     /** The result of {@link #stop()}. Except for NOT_RECORDING, the recording has ended in every case. */
     public enum StopResult {
@@ -79,7 +87,7 @@ public class TracingService {
         STARTING,
         /** Events change the recording (always under stateLock). */
         RECORDING,
-        /** stop() cleans up and is the only one that may access the recording. Events are ignored. */
+        /** The cleanup runs and is the only one that may access the recording. Events are ignored. */
         STOPPING
     }
 
@@ -90,6 +98,8 @@ public class TracingService {
     // Never hold it during slow work, because the EventHub thread needs it for every method event.
     private final Object stateLock = new Object();
     private Lifecycle lifecycle = Lifecycle.IDLE;
+    // Set once, when the debug session ends. No recording can start afterwards.
+    private boolean sessionTerminated = false;
 
     // Session-specific: survives STOP.
     private final IDebugSession debugSession;
@@ -97,6 +107,9 @@ public class TracingService {
     private final Supplier<TelemetryExporter> telemetryFactory;
     private long recordingGenerationCounter = 0;
     private Disposable eventSubscription;
+    // Cleans up when the session ends, so the EventHub thread does not have to wait for JDI or the export.
+    // The thread is only created when it is needed.
+    final ExecutorService cleanupExecutor = Executors.newSingleThreadExecutor(TracingService::newCleanupThread);
     // OpenTelemetry SDK, created at the first START and kept until the session ends.
     private TelemetryExporter telemetry;
 
@@ -122,12 +135,13 @@ public class TracingService {
      * Starts a new recording with the given filters.
      * If anything fails, the partly created JDI requests are removed again and the error is thrown.
      *
-     * @return false if a recording is already running, or is still being started or stopped.
+     * @return false if a recording is already running, or is still being started or stopped,
+     *         or if the debug session has ended (also if it ends while the recording is being started).
      */
     public boolean start(TracingConfiguration configuration) {
         RecordingState recording;
         synchronized (stateLock) {
-            if (lifecycle != Lifecycle.IDLE) {
+            if (sessionTerminated || lifecycle != Lifecycle.IDLE) {
                 return false;
             }
             lifecycle = Lifecycle.STARTING;
@@ -144,17 +158,22 @@ public class TracingService {
                 request.enable();
             }
         } catch (RuntimeException | Error e) {
-            try {
-                deleteRequests(recording);
-            } finally {
-                becomeIdle();
-            }
+            finishTransition(recording, deleteRequests(recording));
             throw e;
         }
 
         int requestCount = recording.ownedRequests.size();
+        boolean cancelled;
         synchronized (stateLock) {
-            lifecycle = Lifecycle.RECORDING;
+            cancelled = sessionTerminated;
+            if (!cancelled) {
+                lifecycle = Lifecycle.RECORDING;
+            }
+        }
+        if (cancelled) {
+            // The session ended in the meantime and terminate() left the cleanup to this method.
+            finishTransition(recording, deleteRequests(recording));
+            return false;
         }
         logger.info(String.format("ExplorViz tracing started: debugRunId=%s, generation=%d, includes=%s, excludes=%s, "
                 + "requests=%d, service=%s, export=%s",
@@ -168,10 +187,6 @@ public class TracingService {
      * (for a limited time) until the spans are exported. Must not be called on the EventHub thread.
      */
     public StopResult stop() {
-        return stop(REASON_RECORDING_STOPPED, true);
-    }
-
-    private StopResult stop(String reason, boolean waitForExport) {
         RecordingState recording;
         synchronized (stateLock) {
             if (lifecycle != Lifecycle.RECORDING) {
@@ -179,7 +194,52 @@ public class TracingService {
             }
             recording = beginStopping();
         }
-        return cleanUp(recording, reason, waitForExport);
+        return cleanUp(recording, REASON_RECORDING_STOPPED);
+    }
+
+    /**
+     * Ends tracing because the debug session ends: finishes a running recording and releases the resources of the
+     * session. Does not block, so it may be called on the EventHub thread. Only the first call has an effect.
+     */
+    public void terminate(String reason) {
+        RecordingState recording = null;
+        synchronized (stateLock) {
+            if (sessionTerminated) {
+                return;
+            }
+            sessionTerminated = true;
+            if (lifecycle == Lifecycle.RECORDING) {
+                recording = beginStopping();
+            } else if (lifecycle != Lifecycle.IDLE && !currentRecording.cleanupFailed) {
+                // start() or stop() is still working. It releases the resources when it is done.
+                return;
+            }
+        }
+        RecordingState openRecording = recording;
+        runInBackground(() -> {
+            if (openRecording != null) {
+                // This also releases the resources at the end, because sessionTerminated is set.
+                cleanUp(openRecording, reason);
+            } else {
+                releaseSessionResources();
+            }
+        });
+    }
+
+    private void runInBackground(Runnable cleanup) {
+        try {
+            cleanupExecutor.execute(cleanup);
+        } catch (RejectedExecutionException e) {
+            // Without the cleanup, the recording would stay in STOPPING and its spans would be lost.
+            logger.log(Level.WARNING, "ExplorViz tracing: the cleanup executor is not available", e);
+            newCleanupThread(cleanup).start();
+        }
+    }
+
+    private static Thread newCleanupThread(Runnable cleanup) {
+        Thread thread = new Thread(cleanup, "ExplorViz Tracing Cleanup");
+        thread.setDaemon(true);
+        return thread;
     }
 
     /**
@@ -192,38 +252,37 @@ public class TracingService {
         return currentRecording;
     }
 
-    /** Runs while STOPPING and without stateLock. If one step fails, the next steps still run. */
-    private StopResult cleanUp(RecordingState recording, String reason, boolean waitForExport) {
+    /**
+     * Runs while STOPPING, without stateLock and not on the EventHub thread.
+     * If one step fails, the next steps still run.
+     */
+    private StopResult cleanUp(RecordingState recording, String reason) {
         boolean requestsDeleted = false;
         boolean exported = false;
         try {
-            deleteRequests(recording);
-            requestsDeleted = true;
-        } catch (RuntimeException e) {
-            logger.log(Level.SEVERE, "ExplorViz tracing could not delete its JDI requests", e);
-        }
-        try {
+            requestsDeleted = deleteRequests(recording);
             endOpenSpans(recording, reason);
-            exported = waitForExport && exportSpans(recording);
+            exported = exportSpans(recording);
         } catch (RuntimeException e) {
             logger.log(Level.SEVERE, "ExplorViz tracing could not end or export all spans", e);
+        } finally {
+            logStopped(recording, reason, exported);
+            finishTransition(recording, requestsDeleted);
         }
+        if (!requestsDeleted) {
+            return StopResult.CLEANUP_FAILED;
+        }
+        return exported ? StopResult.STOPPED : StopResult.EXPORT_INCOMPLETE;
+    }
 
+    private void logStopped(RecordingState recording, String reason, boolean exported) {
         long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
         logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, reason=%s, "
                 + "spans started=%d, ended=%d (partial=%d), still open=%d, invalid threads=%d, "
                 + "JDI requests left=%d, export=%s",
                 debugRunId, recording.generation, reason, recording.startedSpans, recording.endedSpans,
                 recording.partialSpans, openSpans, recording.invalidThreadIds.size(), recording.ownedRequests.size(),
-                !waitForExport ? "in background" : exported ? "complete" : "incomplete"));
-
-        if (!requestsDeleted) {
-            // Stay in STOPPING: the events of the remaining requests are ignored and no new recording can start.
-            // The JVM drops the requests when the debugger disconnects.
-            return StopResult.CLEANUP_FAILED;
-        }
-        becomeIdle();
-        return exported ? StopResult.STOPPED : StopResult.EXPORT_INCOMPLETE;
+                exported ? "complete" : "incomplete"));
     }
 
     /** Returns true if all spans of the recording reached the collector. */
@@ -234,11 +293,42 @@ public class TracingService {
                 && exporter.getFailedSpans() == recording.failedSpansAtStart;
     }
 
-    /** Ends STARTING or STOPPING: the recording is gone and a new one may start. */
-    private void becomeIdle() {
+    /**
+     * Ends STARTING or STOPPING: the recording is gone and a new one may start.
+     * If the session has ended in the meantime, this also releases its resources.
+     */
+    private void finishTransition(RecordingState recording, boolean requestsDeleted) {
+        boolean release;
         synchronized (stateLock) {
-            currentRecording = null;
-            lifecycle = Lifecycle.IDLE;
+            if (requestsDeleted) {
+                currentRecording = null;
+                lifecycle = Lifecycle.IDLE;
+            } else {
+                // Stay in this state: the events of the remaining requests are ignored and no new recording can start.
+                // The JVM drops the requests when the debugger disconnects.
+                recording.cleanupFailed = true;
+            }
+            release = sessionTerminated;
+        }
+        if (release) {
+            releaseSessionResources();
+        }
+    }
+
+    /**
+     * Releases everything that belongs to the session. Runs once, after the cleanup of the last recording:
+     * either in terminate(), or in the start() or stop() that was still working at that time.
+     */
+    private void releaseSessionResources() {
+        try {
+            if (eventSubscription != null) {
+                eventSubscription.dispose();
+            }
+            if (telemetry != null) {
+                telemetry.shutdown();
+            }
+        } finally {
+            cleanupExecutor.shutdown();
         }
     }
 
@@ -250,23 +340,6 @@ public class TracingService {
 
     public String getDebugRunId() {
         return debugRunId;
-    }
-
-    /**
-     * Stops recording and ends the EventHub subscription. Called when the debug session ends or is replaced.
-     * Later (M3.3): also handle a session that ends while a recording is being started or stopped.
-     */
-    public void dispose() {
-        // This can run on the EventHub thread, so do not wait here: shutdown() exports the remaining spans.
-        stop(REASON_VM_TERMINATED, false);
-        if (eventSubscription != null) {
-            eventSubscription.dispose();
-            eventSubscription = null;
-        }
-        if (telemetry != null) {
-            telemetry.shutdown();
-            telemetry = null;
-        }
     }
 
     // ---- OpenTelemetry ----
@@ -323,16 +396,21 @@ public class TracingService {
         request.putProperty(GENERATION_PROPERTY, recording.generation);
     }
 
-    private void deleteRequests(RecordingState recording) {
-        if (recording.ownedRequests.isEmpty()) {
-            return;
-        }
+    /** Returns false if the requests could not be deleted. */
+    private boolean deleteRequests(RecordingState recording) {
         try {
-            debugSession.getVM().eventRequestManager().deleteEventRequests(new ArrayList<>(recording.ownedRequests));
+            if (!recording.ownedRequests.isEmpty()) {
+                debugSession.getVM().eventRequestManager()
+                        .deleteEventRequests(new ArrayList<>(recording.ownedRequests));
+            }
         } catch (VMDisconnectedException e) {
             // The JVM is gone, so its requests are gone too.
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "ExplorViz tracing could not delete its JDI requests", e);
+            return false;
         }
         recording.ownedRequests.clear();
+        return true;
     }
 
     // ---- Events from the EventHub ----
@@ -347,8 +425,12 @@ public class TracingService {
             if (event instanceof MethodEntryEvent || event instanceof MethodExitEvent
                     || event instanceof ThreadDeathEvent) {
                 onRecordingEvent(event);
+            } else if (event instanceof VMDeathEvent) {
+                terminate(REASON_VM_TERMINATED);
+            } else if (event instanceof VMDisconnectEvent) {
+                // Without a VMDeathEvent before, e.g. if the process was killed.
+                terminate(REASON_VM_DISCONNECTED);
             }
-            // Later (M3.3): VMDeathEvent / VMDisconnectEvent.
         } catch (Exception e) {
             // An exception here would end the subscription, so log it and keep going.
             logger.log(Level.WARNING, "ExplorViz tracing could not handle " + debugEvent.event, e);
@@ -533,11 +615,19 @@ public class TracingService {
                 && Long.valueOf(recording.generation).equals(request.getProperty(GENERATION_PROPERTY));
     }
 
+    /** After an error, no more events arrive. */
     private void onEventHubError(Throwable error) {
-        logger.fine("ExplorViz tracing: EventHub ended with " + error);
+        if (error instanceof VMDisconnectedException) {
+            // The EventHub ends this way at every normal end of the JVM.
+            terminate(REASON_VM_DISCONNECTED);
+        } else {
+            logger.log(Level.SEVERE, "ExplorViz tracing receives no more events", error);
+            terminate(REASON_EVENT_SUBSCRIPTION_FAILED);
+        }
     }
 
     private void onEventHubCompleted() {
-        logger.fine("ExplorViz tracing: EventHub completed");
+        // The EventHub was closed, because the debugger ends the session.
+        terminate(REASON_VM_DISCONNECTED);
     }
 }
