@@ -28,6 +28,12 @@ class RecordingState {
     // Their method events are ignored until the thread dies or the recording ends.
     final Set<Long> invalidThreadIds = new HashSet<>();
 
+    // When the recording ended (epoch milliseconds). Set once, at the change to STOPPING.
+    long cutoffMillis;
+
+    // The exporter's failed spans before this recording, to see at STOP if a span of this recording failed.
+    long failedSpansAtStart;
+
     // Numbers for the log at STOP.
     long startedSpans = 0;
     long endedSpans = 0;

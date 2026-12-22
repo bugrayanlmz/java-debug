@@ -43,8 +43,19 @@ public class TracingRequestHandler implements IDebugRequestHandler {
                             "Tracing is already active, or the previous recording is still being stopped.");
                 }
             } else {
-                // Without a running recording this does nothing, e.g. if it was stopped a moment ago.
-                tracing.stop();
+                switch (tracing.stop()) {
+                    case EXPORT_INCOMPLETE:
+                        return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
+                                "The recording was stopped, but not all spans could be exported. "
+                                        + "Is the OpenTelemetry Collector running?");
+                    case CLEANUP_FAILED:
+                        return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
+                                "The recording was stopped, but its JDI requests could not be removed. "
+                                        + "Restart the debug session before you record again.");
+                    default:
+                        // STOPPED, or NOT_RECORDING, e.g. if it was stopped a moment ago.
+                        break;
+                }
             }
             return CompletableFuture.completedFuture(response);
         } catch (Exception e) {

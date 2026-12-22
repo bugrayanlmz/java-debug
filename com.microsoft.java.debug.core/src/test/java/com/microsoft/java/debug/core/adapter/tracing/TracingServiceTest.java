@@ -12,17 +12,21 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Test;
 
+import com.microsoft.java.debug.core.adapter.tracing.TracingService.StopResult;
 import com.sun.jdi.Method;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.MethodEntryRequest;
 
+import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.data.StatusData;
 
 public class TracingServiceTest {
     private static final TracingConfiguration CONFIGURATION =
@@ -54,7 +58,7 @@ public class TracingServiceTest {
         debuggee.enter(MAIN, inner);
         debuggee.exit(MAIN, inner);
         debuggee.exit(MAIN, outer);
-        assertTrue(service.stop());
+        assertEquals(StopResult.STOPPED, service.stop());
         assertFalse(service.isRecording());
 
         List<SpanData> spans = allSpansAfterDispose();
@@ -70,7 +74,7 @@ public class TracingServiceTest {
     public void ignoresEventsOutsideOfARecording() {
         assertTrue(service.start(CONFIGURATION));
         MethodEntryRequest firstRequest = debuggee.request(MethodEntryRequest.class);
-        assertTrue(service.stop());
+        assertEquals(StopResult.STOPPED, service.stop());
 
         // Late events of the stopped recording: while idle, and during the next recording.
         debuggee.send(FakeDebuggee.event(MethodEntryEvent.class, firstRequest, MAIN, outer));
@@ -81,7 +85,7 @@ public class TracingServiceTest {
         debuggee.send(FakeDebuggee.event(MethodEntryEvent.class, null, MAIN, outer));
         debuggee.enter(MAIN, inner);
         debuggee.exit(MAIN, inner);
-        assertTrue(service.stop());
+        assertEquals(StopResult.STOPPED, service.stop());
 
         assertEquals("demo.Demo.inner", names(allSpansAfterDispose()));
     }
@@ -91,9 +95,9 @@ public class TracingServiceTest {
         assertTrue(service.start(CONFIGURATION));
         assertEquals(1L, generationOfActiveRequests());
         assertFalse("A second START must be rejected.", service.start(CONFIGURATION));
-        assertTrue(service.stop());
+        assertEquals(StopResult.STOPPED, service.stop());
         assertTrue(debuggee.requestsNow().isEmpty());
-        assertFalse("There is nothing left to stop.", service.stop());
+        assertEquals("There is nothing left to stop.", StopResult.NOT_RECORDING, service.stop());
 
         assertTrue(service.start(CONFIGURATION));
         assertEquals(2L, generationOfActiveRequests());
@@ -133,19 +137,20 @@ public class TracingServiceTest {
             awaitLatch(finishCleanup);
         };
 
-        CompletableFuture<Boolean> firstStop = CompletableFuture.supplyAsync(service::stop);
+        CompletableFuture<StopResult> firstStop = CompletableFuture.supplyAsync(service::stop);
         awaitLatch(cleanupRunning);
         // STOPPING: nobody else may touch the recording, and no call waits for the cleanup.
         assertFalse(service.isRecording());
-        assertFalse("A second STOP must not start another cleanup.", service.stop());
+        assertEquals("A second STOP must not start another cleanup.", StopResult.NOT_RECORDING, service.stop());
         assertFalse("START must wait until the cleanup is done.", service.start(CONFIGURATION));
-        // This exit comes too late, so it must not end the span of the stopped recording.
+        // This exit comes too late: STOP ends the span as partial.
         debuggee.exit(MAIN, outer);
 
         finishCleanup.countDown();
-        assertTrue(firstStop.get(5, TimeUnit.SECONDS));
+        assertEquals(StopResult.STOPPED, firstStop.get(5, TimeUnit.SECONDS));
         assertEquals(1, cleanups.get());
-        assertEquals("", names(allSpansAfterDispose()));
+        assertEquals(1, exporter.spans.size());
+        assertPartial(exporter.spans.get(0), "recording_stopped");
     }
 
     @Test(timeout = 10000)
@@ -161,7 +166,7 @@ public class TracingServiceTest {
         awaitLatch(startRunning);
         assertFalse(service.isRecording());
         assertFalse(service.start(CONFIGURATION));
-        assertFalse(service.stop());
+        assertEquals(StopResult.NOT_RECORDING, service.stop());
 
         finishStart.countDown();
         assertTrue(start.get(5, TimeUnit.SECONDS));
@@ -173,7 +178,7 @@ public class TracingServiceTest {
         for (int round = 0; round < 200; round++) {
             assertTrue(service.start(CONFIGURATION));
             CountDownLatch go = new CountDownLatch(1);
-            List<CompletableFuture<Boolean>> stops = new ArrayList<>();
+            List<CompletableFuture<StopResult>> stops = new ArrayList<>();
             for (int i = 0; i < 4; i++) {
                 stops.add(CompletableFuture.supplyAsync(() -> {
                     awaitLatch(go);
@@ -189,13 +194,130 @@ public class TracingServiceTest {
             });
             go.countDown();
             int successful = 0;
-            for (CompletableFuture<Boolean> stop : stops) {
-                successful += stop.get(5, TimeUnit.SECONDS) ? 1 : 0;
+            for (CompletableFuture<StopResult> stop : stops) {
+                successful += stop.get(5, TimeUnit.SECONDS) == StopResult.STOPPED ? 1 : 0;
             }
             events.get(5, TimeUnit.SECONDS);
             assertEquals("Exactly one STOP does the cleanup.", 1, successful);
             assertFalse(service.isRecording());
             assertTrue(debuggee.requestsNow().isEmpty());
+        }
+    }
+
+    @Test
+    public void stopEndsOpenSpansAtTheCutoffAndExportsThem() throws Exception {
+        long worker = 2;
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.enter(MAIN, inner);
+        debuggee.exit(MAIN, inner);
+        debuggee.enter(MAIN, inner);
+        debuggee.enter(worker, outer);
+        Thread.sleep(20);
+        AtomicLong cleanupStart = new AtomicLong();
+        debuggee.beforeDelete = () -> {
+            // The cleanup takes time, but the cutoff was already taken.
+            cleanupStart.set(System.currentTimeMillis());
+            sleep(50);
+        };
+        long beforeStop = System.currentTimeMillis();
+        assertEquals(StopResult.STOPPED, service.stop());
+
+        // Already exported when stop() returns, not only when the session ends.
+        List<SpanData> spans = exporter.spans;
+        assertEquals(4, spans.size());
+        assertEquals(Boolean.FALSE, spans.get(0).getAttributes().get(TracingService.PARTIAL_END));
+        long end = spans.get(1).getEndEpochNanos();
+        assertTrue(end >= TimeUnit.MILLISECONDS.toNanos(beforeStop));
+        assertTrue(end <= TimeUnit.MILLISECONDS.toNanos(cleanupStart.get()));
+        for (SpanData span : spans.subList(1, 4)) {
+            assertPartial(span, "recording_stopped");
+            assertEquals("All open spans end at the same time.", end, span.getEndEpochNanos());
+        }
+        assertEquals(spans.get(2).getSpanId(), spans.get(1).getParentSpanId());
+    }
+
+    @Test
+    public void partialSpansNeverEndBeforeTheyStart() {
+        // The spans often start in the same millisecond as the cutoff.
+        for (int round = 0; round < 200; round++) {
+            exporter.spans.clear();
+            assertTrue(service.start(CONFIGURATION));
+            debuggee.enter(MAIN, outer);
+            debuggee.enter(MAIN, inner);
+            assertEquals(StopResult.STOPPED, service.stop());
+
+            SpanData innerSpan = exporter.spans.get(0);
+            SpanData outerSpan = exporter.spans.get(1);
+            assertTrue(innerSpan.getEndEpochNanos() >= innerSpan.getStartEpochNanos());
+            assertEquals(outerSpan.getEndEpochNanos(), innerSpan.getEndEpochNanos());
+        }
+    }
+
+    @Test
+    public void stopReportsAFailedExport() {
+        exporter.result = CompletableResultCode::ofFailure;
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        assertEquals(StopResult.EXPORT_INCOMPLETE, service.stop());
+        assertFalse(service.isRecording());
+
+        // The failure belongs to the first recording only.
+        exporter.result = CompletableResultCode::ofSuccess;
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        assertEquals(StopResult.STOPPED, service.stop());
+    }
+
+    @Test(timeout = 10000)
+    public void stopDoesNotWaitForeverForTheExport() {
+        CompletableResultCode hangingExport = new CompletableResultCode();
+        exporter.result = () -> hangingExport;
+        service.exportTimeoutMillis = 100;
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        assertEquals(StopResult.EXPORT_INCOMPLETE, service.stop());
+        assertFalse(service.isRecording());
+        hangingExport.succeed();
+    }
+
+    @Test
+    public void spansAreExportedEvenIfTheRequestsCannotBeDeleted() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.beforeDelete = () -> {
+            throw new IllegalStateException("cannot delete");
+        };
+        assertEquals(StopResult.CLEANUP_FAILED, service.stop());
+        assertFalse(service.isRecording());
+        assertEquals(1, exporter.spans.size());
+        assertPartial(exporter.spans.get(0), "recording_stopped");
+
+        // The old requests still send events. They are ignored, and no second recording can mix with them.
+        debuggee.enter(MAIN, inner);
+        assertFalse(service.start(CONFIGURATION));
+    }
+
+    @Test
+    public void openSpansAreExportedWhenTheSessionEnds() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        List<SpanData> spans = allSpansAfterDispose();
+        assertEquals(1, spans.size());
+        assertPartial(spans.get(0), "vm_terminated");
+    }
+
+    private static void assertPartial(SpanData span, String reason) {
+        assertEquals(Boolean.TRUE, span.getAttributes().get(TracingService.PARTIAL_END));
+        assertEquals(reason, span.getAttributes().get(TracingService.PARTIAL_END_REASON));
+        assertEquals(StatusData.unset(), span.getStatus());
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
         }
     }
 

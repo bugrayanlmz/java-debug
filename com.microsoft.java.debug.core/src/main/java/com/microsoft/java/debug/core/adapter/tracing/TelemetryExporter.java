@@ -1,6 +1,7 @@
 package com.microsoft.java.debug.core.adapter.tracing;
 
 import java.util.Collection;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
@@ -84,9 +85,19 @@ final class TelemetryExporter {
         return serviceName;
     }
 
-    /** Asks the SDK to export the finished spans now instead of waiting for the next batch. Does not block. */
-    void forceFlush() {
-        tracerProvider.forceFlush();
+    /** The number of spans that could not be exported since this exporter was created. */
+    long getFailedSpans() {
+        return failedSpans.get();
+    }
+
+    /**
+     * Exports the finished spans now instead of waiting for the next batch, and waits until this is done.
+     * The batch processor also reports success if an export failed, so check {@link #getFailedSpans()} too.
+     *
+     * @return false if it took longer than the timeout. The export then continues in the background.
+     */
+    boolean flush(long timeout, TimeUnit unit) {
+        return tracerProvider.forceFlush().join(timeout, unit).isSuccess();
     }
 
     /** Exports the remaining finished spans and stops the export thread. Does not block. */

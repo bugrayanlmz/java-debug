@@ -4,6 +4,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.Supplier;
 
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.trace.data.SpanData;
@@ -15,10 +16,13 @@ class InMemorySpanExporter implements SpanExporter {
     /** Reached when the SDK has exported everything and was shut down. */
     final CountDownLatch shutdown = new CountDownLatch(1);
 
+    /** The result of the next exports, e.g. a failure if the collector is not running. */
+    volatile Supplier<CompletableResultCode> result = CompletableResultCode::ofSuccess;
+
     @Override
     public CompletableResultCode export(Collection<SpanData> batch) {
         spans.addAll(batch);
-        return CompletableResultCode.ofSuccess();
+        return result.get();
     }
 
     @Override

@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -28,6 +29,7 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.reactivex.disposables.Disposable;
 
 /**
@@ -52,6 +54,20 @@ public class TracingService {
     static final AttributeKey<String> PARTIAL_END_REASON = AttributeKey.stringKey("explorviz.partial_end_reason");
     static final String REASON_STACK_MISMATCH = "stack_mismatch";
     static final String REASON_THREAD_TERMINATED = "thread_terminated";
+    static final String REASON_RECORDING_STOPPED = "recording_stopped";
+    static final String REASON_VM_TERMINATED = "vm_terminated";
+
+    /** The result of {@link #stop()}. Except for NOT_RECORDING, the recording has ended in every case. */
+    public enum StopResult {
+        /** There was no running recording, or it is already being stopped. */
+        NOT_RECORDING,
+        /** Everything was cleaned up and all spans were exported. */
+        STOPPED,
+        /** Everything was cleaned up, but some spans were not exported (yet). */
+        EXPORT_INCOMPLETE,
+        /** The JDI requests could not be removed. A new recording cannot start in this debug session. */
+        CLEANUP_FAILED
+    }
 
     private static final Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
 
@@ -66,6 +82,9 @@ public class TracingService {
         /** stop() cleans up and is the only one that may access the recording. Events are ignored. */
         STOPPING
     }
+
+    /** How long STOP waits for the export. The debug adapter handles no other request in this time. */
+    long exportTimeoutMillis = 5000;
 
     // Guards lifecycle and currentRecording, and the content of the recording while RECORDING.
     // Never hold it during slow work, because the EventHub thread needs it for every method event.
@@ -119,6 +138,7 @@ public class TracingService {
         TelemetryExporter exporter;
         try {
             exporter = getOrCreateTelemetry();
+            recording.failedSpansAtStart = exporter.getFailedSpans();
             createRequests(recording);
             for (EventRequest request : recording.ownedRequests) {
                 request.enable();
@@ -144,33 +164,74 @@ public class TracingService {
     }
 
     /**
-     * Stops the current recording and removes its JDI requests.
-     *
-     * @return false if there is no running recording, or if it is already being stopped.
+     * Stops the current recording: removes its JDI requests, ends the open spans as partial and waits
+     * (for a limited time) until the spans are exported. Must not be called on the EventHub thread.
      */
-    public boolean stop() {
+    public StopResult stop() {
+        return stop(REASON_RECORDING_STOPPED, true);
+    }
+
+    private StopResult stop(String reason, boolean waitForExport) {
         RecordingState recording;
         synchronized (stateLock) {
             if (lifecycle != Lifecycle.RECORDING) {
-                return false;
+                return StopResult.NOT_RECORDING;
             }
-            // From here on, onDebugEvent() ignores the recording's events.
-            lifecycle = Lifecycle.STOPPING;
-            recording = currentRecording;
+            recording = beginStopping();
         }
+        return cleanUp(recording, reason, waitForExport);
+    }
 
+    /**
+     * Ends the recording phase. From here on, onDebugEvent() ignores the recording's events, and the
+     * cutoff is the end time of all spans that are still open. The caller must hold stateLock.
+     */
+    private RecordingState beginStopping() {
+        lifecycle = Lifecycle.STOPPING;
+        currentRecording.cutoffMillis = System.currentTimeMillis();
+        return currentRecording;
+    }
+
+    /** Runs while STOPPING and without stateLock. If one step fails, the next steps still run. */
+    private StopResult cleanUp(RecordingState recording, String reason, boolean waitForExport) {
+        boolean requestsDeleted = false;
+        boolean exported = false;
         try {
             deleteRequests(recording);
-            // Later (M3.2): end the spans that are still open and flush the OpenTelemetry SDK.
-            long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
-            logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, "
-                    + "spans started=%d, ended=%d (partial=%d), still open=%d, invalid threads=%d",
-                    debugRunId, recording.generation, recording.startedSpans, recording.endedSpans,
-                    recording.partialSpans, openSpans, recording.invalidThreadIds.size()));
-        } finally {
-            becomeIdle();
+            requestsDeleted = true;
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "ExplorViz tracing could not delete its JDI requests", e);
         }
-        return true;
+        try {
+            endOpenSpans(recording, reason);
+            exported = waitForExport && exportSpans(recording);
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "ExplorViz tracing could not end or export all spans", e);
+        }
+
+        long openSpans = recording.spanStacks.values().stream().mapToLong(Deque::size).sum();
+        logger.info(String.format("ExplorViz tracing stopped: debugRunId=%s, generation=%d, reason=%s, "
+                + "spans started=%d, ended=%d (partial=%d), still open=%d, invalid threads=%d, "
+                + "JDI requests left=%d, export=%s",
+                debugRunId, recording.generation, reason, recording.startedSpans, recording.endedSpans,
+                recording.partialSpans, openSpans, recording.invalidThreadIds.size(), recording.ownedRequests.size(),
+                !waitForExport ? "in background" : exported ? "complete" : "incomplete"));
+
+        if (!requestsDeleted) {
+            // Stay in STOPPING: the events of the remaining requests are ignored and no new recording can start.
+            // The JVM drops the requests when the debugger disconnects.
+            return StopResult.CLEANUP_FAILED;
+        }
+        becomeIdle();
+        return exported ? StopResult.STOPPED : StopResult.EXPORT_INCOMPLETE;
+    }
+
+    /** Returns true if all spans of the recording reached the collector. */
+    private boolean exportSpans(RecordingState recording) {
+        TelemetryExporter exporter = telemetry;
+        return exporter != null
+                && exporter.flush(exportTimeoutMillis, TimeUnit.MILLISECONDS)
+                && exporter.getFailedSpans() == recording.failedSpansAtStart;
     }
 
     /** Ends STARTING or STOPPING: the recording is gone and a new one may start. */
@@ -196,13 +257,13 @@ public class TracingService {
      * Later (M3.3): also handle a session that ends while a recording is being started or stopped.
      */
     public void dispose() {
-        stop();
+        // This can run on the EventHub thread, so do not wait here: shutdown() exports the remaining spans.
+        stop(REASON_VM_TERMINATED, false);
         if (eventSubscription != null) {
             eventSubscription.dispose();
             eventSubscription = null;
         }
         if (telemetry != null) {
-            // Exports the spans that are still waiting. Flushing at STOP comes with M3.2.
             telemetry.shutdown();
             telemetry = null;
         }
@@ -386,7 +447,7 @@ public class TracingService {
         logger.severe(String.format("ExplorViz tracing: method exit does not match the span stack, "
                 + "the thread is no longer recorded: thread=%d, method=%s, stack=%s",
                 threadId, functionName(method), describe(stack)));
-        endRemainingSpans(recording, threadId, REASON_STACK_MISMATCH);
+        endRemainingSpans(recording, threadId, REASON_STACK_MISMATCH, Span::end);
         recording.invalidThreadIds.add(threadId);
     }
 
@@ -400,17 +461,36 @@ public class TracingService {
         if (stack != null && !stack.isEmpty()) {
             logger.warning(String.format("ExplorViz tracing: thread %d ended with %d open method call(s): %s",
                     threadId, stack.size(), describe(stack)));
-            endRemainingSpans(recording, threadId, REASON_THREAD_TERMINATED);
+            endRemainingSpans(recording, threadId, REASON_THREAD_TERMINATED, Span::end);
         }
         recording.spanStacks.remove(threadId);
         recording.invalidThreadIds.remove(threadId);
     }
 
+    /** Ends the open spans of all threads as partial, at the cutoff of the recording. */
+    private static void endOpenSpans(RecordingState recording, String reason) {
+        long cutoffNanos = TimeUnit.MILLISECONDS.toNanos(recording.cutoffMillis);
+        for (Long threadId : new ArrayList<>(recording.spanStacks.keySet())) {
+            Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
+            // Start times are more precise than the cutoff, so a span of the last millisecond can start after it.
+            // The top span started last: no span of the thread may end before that time.
+            long endNanos = stack.isEmpty() ? cutoffNanos : Math.max(cutoffNanos, startNanos(stack.peek().span));
+            endRemainingSpans(recording, threadId, reason, span -> span.end(endNanos, TimeUnit.NANOSECONDS));
+        }
+    }
+
+    private static long startNanos(Span span) {
+        return span instanceof ReadableSpan ? ((ReadableSpan) span).toSpanData().getStartEpochNanos() : 0;
+    }
+
     /**
-     * Ends all spans of a thread (innermost first) with explorviz.partial_end=true and the reason,
-     * at the time of the observation. The status stays UNSET, because the cause is not known.
+     * Ends all spans of a thread (innermost first) with explorviz.partial_end=true and the reason.
+     * The status stays UNSET, because the cause is not known.
+     *
+     * @param endSpan ends one span, either now (the time of the observation) or at a given time.
      */
-    private static void endRemainingSpans(RecordingState recording, long threadId, String reason) {
+    private static void endRemainingSpans(RecordingState recording, long threadId, String reason,
+            Consumer<Span> endSpan) {
         Deque<ActiveInvocation> stack = recording.spanStacks.remove(threadId);
         if (stack == null) {
             return;
@@ -419,7 +499,7 @@ public class TracingService {
             Span span = stack.pop().span;
             span.setAttribute(PARTIAL_END, true);
             span.setAttribute(PARTIAL_END_REASON, reason);
-            span.end();
+            endSpan.accept(span);
             recording.endedSpans++;
             recording.partialSpans++;
         }
