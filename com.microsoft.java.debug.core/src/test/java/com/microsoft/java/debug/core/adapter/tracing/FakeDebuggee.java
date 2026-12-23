@@ -59,7 +59,8 @@ class FakeDebuggee {
                     throw new UnsupportedOperationException(method.getName());
             }
         });
-        VirtualMachine vm = fake(VirtualMachine.class, (proxy, method, args) -> manager);
+        VirtualMachine vm = fake(VirtualMachine.class, (proxy, method, args) ->
+                "canPopFrames".equals(method.getName()) ? true : manager);
         IEventHub eventHub = fake(IEventHub.class, (proxy, method, args) -> events);
         return fake(IDebugSession.class, (proxy, method, args) -> "getVM".equals(method.getName()) ? vm : eventHub);
     }

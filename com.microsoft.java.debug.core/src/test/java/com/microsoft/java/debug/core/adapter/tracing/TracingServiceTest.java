@@ -282,6 +282,34 @@ public class TracingServiceTest {
         assertEquals(StopResult.STOPPED, service.stop());
     }
 
+    /** The queue is full while the first export is still waiting for the collector, so OpenTelemetry drops spans. */
+    @Test(timeout = 10000)
+    public void stopReportsDroppedSpans() {
+        CompletableResultCode slowExport = new CompletableResultCode();
+        exporter.result = () -> slowExport;
+        FakeDebuggee program = new FakeDebuggee();
+        TracingService smallQueue = new TracingService(program.session(), "run-2", () -> new TelemetryExporter(
+                new TelemetrySettings(null, null, 10, 5), "run-2", exporter), (recording, reason) -> { });
+        try {
+            assertTrue(smallQueue.start(CONFIGURATION));
+            for (int i = 0; i < 100; i++) {
+                program.enter(MAIN, outer);
+                program.exit(MAIN, outer);
+            }
+            exporter.result = CompletableResultCode::ofSuccess;
+            slowExport.succeed();
+            assertEquals(StopResult.EXPORT_INCOMPLETE, smallQueue.stop());
+            assertTrue(exporter.spans.size() < 100);
+
+            // The loss belongs to the first recording only.
+            assertTrue(smallQueue.start(CONFIGURATION));
+            program.enter(MAIN, outer);
+            assertEquals(StopResult.STOPPED, smallQueue.stop());
+        } finally {
+            smallQueue.terminate(TracingService.REASON_VM_DISCONNECTED);
+        }
+    }
+
     @Test(timeout = 10000)
     public void stopDoesNotWaitForeverForTheExport() {
         CompletableResultCode hangingExport = new CompletableResultCode();

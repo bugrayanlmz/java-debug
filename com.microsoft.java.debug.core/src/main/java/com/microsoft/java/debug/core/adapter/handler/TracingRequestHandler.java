@@ -48,7 +48,8 @@ public class TracingRequestHandler implements IDebugRequestHandler {
                     case EXPORT_INCOMPLETE:
                         return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
                                 "The recording was stopped, but not all spans could be exported. "
-                                        + "Is the OpenTelemetry Collector running?");
+                                        + "Is the OpenTelemetry Collector running? If it is, the program produced "
+                                        + "spans faster than they could be sent. Use a narrower filter.");
                     case CLEANUP_FAILED:
                         return AdapterUtils.createAsyncErrorResponse(response, ErrorCode.UNKNOWN_FAILURE,
                                 "The recording was stopped, but its JDI requests could not be removed. "

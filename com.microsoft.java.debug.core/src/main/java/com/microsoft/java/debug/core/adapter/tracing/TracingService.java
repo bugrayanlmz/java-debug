@@ -66,6 +66,10 @@ public class TracingService {
     static final String REASON_EVENT_SUBSCRIPTION_FAILED = "event_subscription_failed";
     /** The debugger is about to run code of the program, e.g. for a Watch expression or a conditional breakpoint. */
     public static final String REASON_DEBUGGER_EVALUATION = "debugger_evaluation";
+    /** The debugger is about to remove frames from a thread's stack, so a method can run again. */
+    public static final String REASON_RESTART_FRAME = "restart_frame";
+    /** The debugger is about to replace classes, which can also remove frames from the stacks. */
+    public static final String REASON_HOT_CODE_REPLACE = "hot_code_replace";
 
     /** The result of {@link #stop()}. Except for NOT_RECORDING, the recording has ended in every case. */
     public enum StopResult {
@@ -176,7 +180,7 @@ public class TracingService {
         TelemetryExporter exporter;
         try {
             exporter = getOrCreateTelemetry();
-            recording.failedSpansAtStart = exporter.getFailedSpans();
+            recording.exportedSpansAtStart = exporter.getExportedSpans();
             createRequests(recording);
             for (EventRequest request : recording.ownedRequests) {
                 request.enable();
@@ -336,15 +340,32 @@ public class TracingService {
                 + "JDI requests left=%d, export=%s",
                 debugRunId, recording.generation, reason, recording.startedSpans, recording.endedSpans,
                 recording.partialSpans, openSpans, recording.invalidThreadIds.size(), recording.ownedRequests.size(),
-                exported ? "complete" : "incomplete"));
+                exported ? "complete" : "incomplete (missing spans=" + missingSpans(recording) + ")"));
     }
 
-    /** Returns true if all spans of the recording reached the collector. */
+    /**
+     * Returns true if all spans of the recording reached the collector. The batch processor does not report failed
+     * exports, nor spans that it dropped because its queue was full, so the exported spans are counted.
+     */
     private boolean exportSpans(RecordingState recording) {
-        TelemetryExporter exporter = telemetry;
-        return exporter != null
-                && exporter.flush(exportTimeoutMillis, TimeUnit.MILLISECONDS)
-                && exporter.getFailedSpans() == recording.failedSpansAtStart;
+        // If two flushes follow each other within microseconds, OpenTelemetry can answer the second one with the
+        // result of the first one. So try once more before spans are reported as missing.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (!telemetry.flush(exportTimeoutMillis, TimeUnit.MILLISECONDS)) {
+                break;
+            }
+            if (missingSpans(recording) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The number of ended spans that have not been exported (yet). */
+    private long missingSpans(RecordingState recording) {
+        long exported = telemetry.getExportedSpans() - recording.exportedSpansAtStart;
+        // Late spans of an earlier recording can be counted here too, if its STOP did not wait for them.
+        return Math.max(0, recording.endedSpans - exported);
     }
 
     /**

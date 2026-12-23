@@ -73,6 +73,7 @@ import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.HotCodeReplaceEvent;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IHotCodeReplaceProvider;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 
 import com.sun.jdi.IncompatibleThreadStateException;
@@ -382,6 +383,9 @@ public class JavaHotCodeReplaceProvider implements IHotCodeReplaceProvider, IRes
             publishEvent(HotCodeReplaceEvent.EventType.ERROR, "JVM doesn't support hot reload classes");
             return "JVM doesn't support hot reload classes";
         }
+
+        // Frames of changed methods are removed without a MethodExitEvent, and the classes change during the recording.
+        context.stopTracingForDebuggerOperation(TracingService.REASON_HOT_CODE_REPLACE);
 
         String errorMessage = null;
         publishEvent(HotCodeReplaceEvent.EventType.STARTING, "Start hot code replacement procedure...");

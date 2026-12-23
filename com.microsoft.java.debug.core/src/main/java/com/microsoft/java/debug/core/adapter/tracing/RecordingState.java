@@ -34,8 +34,8 @@ class RecordingState {
     // The JDI requests could not be deleted, so no new recording can start (guarded by TracingService.stateLock).
     boolean cleanupFailed;
 
-    // The exporter's failed spans before this recording, to see at STOP if a span of this recording failed.
-    long failedSpansAtStart;
+    // The number of exported spans before this recording, to see at STOP if spans of this recording are missing.
+    long exportedSpansAtStart;
 
     // Numbers for the log at STOP.
     long startedSpans = 0;

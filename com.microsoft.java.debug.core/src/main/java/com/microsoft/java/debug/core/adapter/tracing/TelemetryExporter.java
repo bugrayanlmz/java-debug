@@ -85,14 +85,14 @@ final class TelemetryExporter {
         return serviceName;
     }
 
-    /** The number of spans that could not be exported since this exporter was created. */
-    long getFailedSpans() {
-        return failedSpans.get();
+    /** The number of spans that were exported successfully since this exporter was created. */
+    long getExportedSpans() {
+        return exportedSpans.get();
     }
 
     /**
      * Exports the finished spans now instead of waiting for the next batch, and waits until this is done.
-     * The batch processor also reports success if an export failed, so check {@link #getFailedSpans()} too.
+     * The batch processor also reports success if spans were lost, so check {@link #getExportedSpans()} too.
      *
      * @return false if it took longer than the timeout. The export then continues in the background.
      */

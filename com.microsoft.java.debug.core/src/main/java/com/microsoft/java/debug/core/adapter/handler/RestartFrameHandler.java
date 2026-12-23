@@ -22,6 +22,7 @@ import com.microsoft.java.debug.core.adapter.AdapterUtils;
 import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.adapter.variables.StackFrameReference;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Events.UserNotificationEvent.NotificationType;
@@ -61,6 +62,8 @@ public class RestartFrameHandler implements IDebugRequestHandler {
         if (canRestartFrame(context, stackFrameReference)) {
             try {
                 ThreadReference reference = stackFrameReference.getThread();
+                // The removed frames send no MethodExitEvent, so the recorded span stack would no longer match.
+                context.stopTracingForDebuggerOperation(TracingService.REASON_RESTART_FRAME);
                 popStackFrames(context, stackFrameReference);
                 stepInto(context, reference);
             } catch (DebugException de) {
