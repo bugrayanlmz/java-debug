@@ -10,8 +10,8 @@ import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
 
-/** Keeps the exported spans in a list instead of sending them to a collector. */
-class InMemorySpanExporter implements SpanExporter {
+/** Keeps the exported spans in a list, and lets a test decide whether an export succeeds. */
+class ControlledSpanExporter implements SpanExporter {
     final List<SpanData> spans = new CopyOnWriteArrayList<>();
     /** Reached when the SDK has exported everything and was shut down. */
     final CountDownLatch shutdown = new CountDownLatch(1);

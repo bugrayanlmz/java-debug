@@ -103,5 +103,11 @@
             <version>3.4</version>
             <scope>test</scope>
         </dependency>
+        <!-- ExplorViz tracing: InMemorySpanExporter -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-testing</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

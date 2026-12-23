@@ -26,6 +26,7 @@ import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
 import com.sun.jdi.request.MethodExitRequest;
+import com.sun.jdi.request.VMDeathRequest;
 
 import io.reactivex.subjects.PublishSubject;
 
@@ -51,8 +52,13 @@ class FakeDebuggee {
                     return addRequest(MethodEntryRequest.class);
                 case "createMethodExitRequest":
                     return addRequest(MethodExitRequest.class);
+                case "createVMDeathRequest":
+                    return addRequest(VMDeathRequest.class);
                 case "deleteEventRequests":
                     beforeDelete.run();
+                    if (((Collection<?>) args[0]).stream().anyMatch(VMDeathRequest.class::isInstance)) {
+                        throw new InternalError("Eclipse's JDI cannot delete a VMDeathRequest");
+                    }
                     activeRequests.removeAll((Collection<?>) args[0]);
                     return null;
                 default:
@@ -70,6 +76,8 @@ class FakeDebuggee {
         T request = fake(type, (proxy, method, args) -> {
             if ("putProperty".equals(method.getName())) {
                 properties.put(args[0], args[1]);
+            } else if ("disable".equals(method.getName())) {
+                activeRequests.remove(proxy);
             }
             return "getProperty".equals(method.getName()) ? properties.get(args[0]) : null;
         });

@@ -8,6 +8,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -29,6 +30,7 @@ import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
 import com.sun.jdi.request.MethodExitRequest;
+import com.sun.jdi.request.VMDeathRequest;
 
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
@@ -138,14 +140,12 @@ public class TracingService {
     // Recording-specific: null when idle.
     private RecordingState currentRecording;
 
-    public TracingService(IDebugSession debugSession, String debugRunId, TelemetrySettings telemetrySettings,
-            StateListener stateListener) {
-        this(debugSession, debugRunId, () -> new TelemetryExporter(
-                telemetrySettings != null ? telemetrySettings : TelemetrySettings.defaults(), debugRunId), stateListener);
-    }
-
-    /** Lets tests replace the exporter. */
-    TracingService(IDebugSession debugSession, String debugRunId, Supplier<TelemetryExporter> telemetryFactory,
+    /**
+     * Creates the tracing service of one debug session. It does not record before {@link #start}.
+     *
+     * @param telemetryFactory creates the OpenTelemetry SDK of this session. Called once, at the first START.
+     */
+    public TracingService(IDebugSession debugSession, String debugRunId, Supplier<TelemetryExporter> telemetryFactory,
             StateListener stateListener) {
         this.debugSession = debugSession;
         this.debugRunId = debugRunId;
@@ -349,8 +349,11 @@ public class TracingService {
      */
     private boolean exportSpans(RecordingState recording) {
         // If two flushes follow each other within microseconds, OpenTelemetry can answer the second one with the
-        // result of the first one. So try once more before spans are reported as missing.
-        for (int attempt = 0; attempt < 2; attempt++) {
+        // result of the first one. So wait a moment and try again before spans are reported as missing.
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            }
             if (!telemetry.flush(exportTimeoutMillis, TimeUnit.MILLISECONDS)) {
                 break;
             }
@@ -450,6 +453,7 @@ public class TracingService {
      * JDI combines several addClassFilter() calls on one request with AND, so each include needs its own pair.
      * A pair also excludes the includes of all earlier pairs, so a class that matches several includes
      * is reported only once (by the first matching pair).
+     * One more request makes the JVM wait at its end.
      */
     private void createRequests(RecordingState recording) {
         EventRequestManager manager = debugSession.getVM().eventRequestManager();
@@ -463,13 +467,20 @@ public class TracingService {
             MethodEntryRequest entry = manager.createMethodEntryRequest();
             recording.ownedRequests.add(entry);
             applyFilters(includes.get(i), pairExcludes, entry::addClassFilter, entry::addClassExclusionFilter);
-            mark(entry, recording);
+            // SUSPEND_NONE: the application thread keeps running, method events never stop it.
+            mark(entry, recording, EventRequest.SUSPEND_NONE);
 
             MethodExitRequest exit = manager.createMethodExitRequest();
             recording.ownedRequests.add(exit);
             applyFilters(includes.get(i), pairExcludes, exit::addClassFilter, exit::addClassExclusionFilter);
-            mark(exit, recording);
+            mark(exit, recording, EventRequest.SUSPEND_NONE);
         }
+
+        // Keeps the JVM alive at its very end until the EventHub has passed on all earlier events. Without this, the last
+        // method events (all of them in a short program) are lost: JDI cannot look up their methods in a JVM that is gone.
+        VMDeathRequest death = manager.createVMDeathRequest();
+        recording.ownedRequests.add(death);
+        mark(death, recording, EventRequest.SUSPEND_ALL);
     }
 
     private static void applyFilters(String include, List<String> excludes,
@@ -481,9 +492,8 @@ public class TracingService {
         }
     }
 
-    private static void mark(EventRequest request, RecordingState recording) {
-        // SUSPEND_NONE: the application thread keeps running, tracing never stops it.
-        request.setSuspendPolicy(EventRequest.SUSPEND_NONE);
+    private static void mark(EventRequest request, RecordingState recording, int suspendPolicy) {
+        request.setSuspendPolicy(suspendPolicy);
         request.putProperty(TRACING_PROPERTY, Boolean.TRUE);
         request.putProperty(GENERATION_PROPERTY, recording.generation);
     }
@@ -491,10 +501,16 @@ public class TracingService {
     /** Returns false if the requests could not be deleted. */
     private boolean deleteRequests(RecordingState recording) {
         try {
-            if (!recording.ownedRequests.isEmpty()) {
-                debugSession.getVM().eventRequestManager()
-                        .deleteEventRequests(new ArrayList<>(recording.ownedRequests));
+            List<EventRequest> requests = new ArrayList<>(recording.ownedRequests);
+            // Eclipse's JDI, which VS Code uses, cannot delete a VMDeathRequest. It throws an InternalError after it
+            // has disabled the request. Disabling is enough: the JVM forgets the request then.
+            List<EventRequest> onlyDisabled = new ArrayList<>(requests);
+            onlyDisabled.removeIf(request -> !(request instanceof VMDeathRequest));
+            requests.removeAll(onlyDisabled);
+            if (!requests.isEmpty()) {
+                debugSession.getVM().eventRequestManager().deleteEventRequests(requests);
             }
+            onlyDisabled.forEach(EventRequest::disable);
         } catch (VMDisconnectedException e) {
             // The JVM is gone, so its requests are gone too.
         } catch (RuntimeException e) {
@@ -695,6 +711,15 @@ public class TracingService {
         // Top of the stack first.
         return stack.stream().map(invocation -> functionName(invocation.method))
                 .collect(Collectors.joining(", ", "[", "]"));
+    }
+
+    /**
+     * Returns true if the event comes from a JDI request of ExplorViz tracing.
+     * The handlers of the normal debugger must ignore such an event.
+     */
+    public static boolean isTracingEvent(Event event) {
+        EventRequest request = event.request();
+        return request != null && Boolean.TRUE.equals(request.getProperty(TRACING_PROPERTY));
     }
 
     /**

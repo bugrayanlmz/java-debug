@@ -106,6 +106,10 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
                 });
             }
         } else if (event instanceof VMDeathEvent) {
+            if (TracingService.isTracingEvent(event)) {
+                // While recording, the JVM reports its end twice: for the tracing request and, as always, on its own.
+                return;
+            }
             vmHandler.disconnectVirtualMachine(event.virtualMachine());
             context.setVmTerminated();
             context.getProtocolServer().sendEvent(new Events.ExitedEvent(0));

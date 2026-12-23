@@ -18,6 +18,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import com.microsoft.java.debug.core.DebugSettings;
 import com.microsoft.java.debug.core.IDebugSession;
@@ -28,6 +29,7 @@ import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Requests.StepFilters;
 import com.microsoft.java.debug.core.adapter.tracing.TracingLaunchSettings;
+import com.microsoft.java.debug.core.adapter.tracing.TelemetryExporter;
 import com.microsoft.java.debug.core.adapter.tracing.TelemetrySettings;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 
@@ -376,7 +378,8 @@ public class DebugAdapterContext implements IDebugAdapterContext {
         if (session != null) {
             String debugRunId = tracingLaunchSettings != null ? tracingLaunchSettings.debugRunId : null;
             TelemetrySettings telemetry = tracingLaunchSettings != null ? tracingLaunchSettings.telemetry : null;
-            tracingService = new TracingService(session, debugRunId, telemetry, (recording, reason) ->
+            Supplier<TelemetryExporter> exporter = () -> TelemetryExporter.toCollector(telemetry, debugRunId);
+            tracingService = new TracingService(session, debugRunId, exporter, (recording, reason) ->
                     server.sendEvent(new Events.TracingStateEvent(recording, debugRunId, reason)));
         }
     }

@@ -3,6 +3,7 @@ package com.microsoft.java.debug.core.adapter.tracing;
 import java.util.Collection;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.logging.Logger;
 
 import com.microsoft.java.debug.core.Configuration;
@@ -15,6 +16,7 @@ import io.opentelemetry.exporter.otlp.trace.OtlpGrpcSpanExporter;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessorBuilder;
@@ -22,11 +24,11 @@ import io.opentelemetry.sdk.trace.export.SpanExporter;
 import io.opentelemetry.sdk.trace.samplers.Sampler;
 
 /**
- * The OpenTelemetry SDK of one debug session. It creates spans and exports finished spans
- * in batches to the OpenTelemetry Collector (OTLP/gRPC), in the background and during the recording.
+ * The OpenTelemetry SDK of one debug session. It creates spans and exports the finished ones during the recording.
+ * How and where they are exported is decided by whoever creates it, so tests can use the same tracing service.
  * Created at the first START and shut down when the debug session ends.
  */
-final class TelemetryExporter {
+public final class TelemetryExporter {
     static final AttributeKey<String> SERVICE_NAME = AttributeKey.stringKey("service.name");
     /** Temporary attribute name for the debugRunId, still to be agreed with ExplorViz. */
     static final AttributeKey<String> DEBUG_RUN_ID = AttributeKey.stringKey("explorviz.debug_run_id");
@@ -41,12 +43,28 @@ final class TelemetryExporter {
     private final AtomicLong exportedSpans = new AtomicLong();
     private final AtomicLong failedSpans = new AtomicLong();
 
-    TelemetryExporter(TelemetrySettings settings, String debugRunId) {
-        this(settings, debugRunId, OtlpGrpcSpanExporter.builder().setEndpoint(settings.endpoint).build());
+    /**
+     * Exports to the OpenTelemetry Collector (OTLP/gRPC), in batches and in the background.
+     *
+     * @param settings null for the default settings.
+     */
+    public static TelemetryExporter toCollector(TelemetrySettings settings, String debugRunId) {
+        TelemetrySettings actual = settings != null ? settings : TelemetrySettings.defaults();
+        return new TelemetryExporter(actual, debugRunId,
+                OtlpGrpcSpanExporter.builder().setEndpoint(actual.endpoint).build());
     }
 
-    /** Lets tests replace the OTLP exporter. */
     TelemetryExporter(TelemetrySettings settings, String debugRunId, SpanExporter spanExporter) {
+        this(settings, debugRunId, spanExporter, exporter -> batchProcessor(settings, exporter));
+    }
+
+    /**
+     * Exports with the given exporter.
+     *
+     * @param processorFactory creates the processor that passes finished spans to the given exporter.
+     */
+    TelemetryExporter(TelemetrySettings settings, String debugRunId, SpanExporter spanExporter,
+            Function<SpanExporter, SpanProcessor> processorFactory) {
         this.endpoint = settings.endpoint;
         this.serviceName = settings.serviceName;
 
@@ -57,20 +75,23 @@ final class TelemetryExporter {
         // The default resource already contains telemetry.sdk.language=java, which the collector needs.
         Resource resource = Resource.getDefault().merge(Resource.create(attributes.build()));
 
-        BatchSpanProcessorBuilder processor = BatchSpanProcessor.builder(new ResultCountingExporter(spanExporter));
+        this.tracerProvider = SdkTracerProvider.builder()
+                .setResource(resource)
+                .setSampler(Sampler.alwaysOn())
+                .addSpanProcessor(processorFactory.apply(new ResultCountingExporter(spanExporter)))
+                .build();
+        this.tracer = tracerProvider.get(INSTRUMENTATION_SCOPE);
+    }
+
+    private static SpanProcessor batchProcessor(TelemetrySettings settings, SpanExporter exporter) {
+        BatchSpanProcessorBuilder processor = BatchSpanProcessor.builder(exporter);
         if (settings.maxQueueSize > 0) {
             processor.setMaxQueueSize(settings.maxQueueSize);
         }
         if (settings.maxExportBatchSize > 0) {
             processor.setMaxExportBatchSize(settings.maxExportBatchSize);
         }
-
-        this.tracerProvider = SdkTracerProvider.builder()
-                .setResource(resource)
-                .setSampler(Sampler.alwaysOn())
-                .addSpanProcessor(processor.build())
-                .build();
-        this.tracer = tracerProvider.get(INSTRUMENTATION_SCOPE);
+        return processor.build();
     }
 
     Tracer getTracer() {

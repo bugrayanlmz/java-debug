@@ -41,7 +41,7 @@ public class TracingServiceTest {
     private static final long MAIN = 1;
 
     private final FakeDebuggee debuggee = new FakeDebuggee();
-    private final InMemorySpanExporter exporter = new InMemorySpanExporter();
+    private final ControlledSpanExporter exporter = new ControlledSpanExporter();
     private final AtomicInteger createdExporters = new AtomicInteger();
     private final List<String> notifications = new CopyOnWriteArrayList<>();
     private final TracingService service = new TracingService(debuggee.session(), "run-1", () -> {
@@ -491,7 +491,7 @@ public class TracingServiceTest {
             int rounds = 200;
             for (int round = 0; round < rounds; round++) {
                 FakeDebuggee jvm = new FakeDebuggee();
-                InMemorySpanExporter spans = new InMemorySpanExporter();
+                ControlledSpanExporter spans = new ControlledSpanExporter();
                 TracingService session = new TracingService(jvm.session(), "run", () ->
                         new TelemetryExporter(TelemetrySettings.defaults(), "run", spans), (recording, reason) -> { });
                 assertTrue(session.start(CONFIGURATION));
@@ -679,10 +679,12 @@ public class TracingServiceTest {
 
     private long generationOfActiveRequests() {
         List<EventRequest> requests = debuggee.requestsNow();
-        assertEquals("One entry and one exit request.", 2, requests.size());
+        assertEquals("One entry, one exit and one VM death request.", 3, requests.size());
         Object generation = requests.get(0).getProperty(TracingService.GENERATION_PROPERTY);
         assertNotNull(generation);
-        assertEquals(generation, requests.get(1).getProperty(TracingService.GENERATION_PROPERTY));
+        for (EventRequest request : requests) {
+            assertEquals(generation, request.getProperty(TracingService.GENERATION_PROPERTY));
+        }
         return (Long) generation;
     }
 
