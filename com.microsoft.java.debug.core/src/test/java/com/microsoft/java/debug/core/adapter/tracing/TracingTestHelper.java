@@ -25,6 +25,7 @@ import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.DebugUtility;
 import com.microsoft.java.debug.core.IDebugSession;
 import com.sun.jdi.Bootstrap;
+import com.sun.jdi.VirtualMachineManager;
 
 import io.opentelemetry.api.trace.SpanId;
 import io.opentelemetry.api.trace.StatusCode;
@@ -43,6 +44,9 @@ import io.opentelemetry.sdk.trace.export.SpanExporter;
 final class TracingTestHelper {
     static final String PROGRAMS = TracingTestHelper.class.getPackage().getName() + ".testprograms.";
     private static final long TIMEOUT_SECONDS = 20;
+
+    /** The JDI implementation. VS Code uses the one of Eclipse, which behaves differently in some details. */
+    static VirtualMachineManager virtualMachineManager = Bootstrap.virtualMachineManager();
 
     private TracingTestHelper() {
     }
@@ -93,7 +97,7 @@ final class TracingTestHelper {
     static IDebugSession launch(Class<?> program) throws Exception {
         String classPath = new File(program.getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
         String java = new File(System.getProperty("java.home"), "bin/java").getPath();
-        return DebugUtility.launch(Bootstrap.virtualMachineManager(), program.getName(), "", "", "", classPath, null, null, java);
+        return DebugUtility.launch(virtualMachineManager, program.getName(), "", "", "", classPath, null, null, java);
     }
 
     /** Makes sure that no JVM is left, also if a thread of the program is still suspended. The EventHub ends with it. */

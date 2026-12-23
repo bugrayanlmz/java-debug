@@ -188,6 +188,10 @@ public class SetBreakpointsRequestHandler implements IDebugRequestHandler {
         if (debugSession != null) {
             debugSession.getEventHub().events().filter(debugEvent -> debugEvent.event instanceof BreakpointEvent).subscribe(debugEvent -> {
                 Event event = debugEvent.event;
+                if (TracingService.isTracingEvent(event)) {
+                    // Not a breakpoint of the user, so the program must not stop for it.
+                    return;
+                }
                 if (debugEvent.eventSet.size() > 1 && debugEvent.eventSet.stream().anyMatch(t -> t instanceof StepEvent)) {
                     // The StepEvent and BreakpointEvent are grouped in the same event set only if they occurs at the same location and in the same thread.
                     // In order to avoid two duplicated StoppedEvents, the debugger will skip the BreakpointEvent.

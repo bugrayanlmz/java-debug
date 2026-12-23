@@ -11,8 +11,11 @@
 
 package com.microsoft.java.debug.core;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.logging.Logger;
 
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.event.BreakpointEvent;
@@ -66,7 +69,7 @@ public class EventHub implements IEventHub {
                     EventSet set = queue.remove();
 
                     boolean shouldResume = true;
-                    for (Event event : set) {
+                    for (Event event : eventsToPublish(set)) {
                         try {
                             logger.fine("\nJDI Event: " + event + "\n");
                         } catch (VMDisconnectedException e) {
@@ -95,6 +98,36 @@ public class EventHub implements IEventHub {
         }, "Event Hub");
 
         workingThread.start();
+    }
+
+    /**
+     * Returns the events of the set that have a receiver. The events of ExplorViz tracing come first: as soon as the
+     * client is told about a stop, it may resume the thread, and the tracing service must be done with it by then.
+     */
+    private static List<Event> eventsToPublish(EventSet set) {
+        List<Event> events = new ArrayList<>();
+        int tracingEvents = 0;
+        for (Event event : set) {
+            if (isFromDeletedRequest(event)) {
+                continue;
+            }
+            if (TracingService.isTracingEvent(event)) {
+                events.add(tracingEvents++, event);
+            } else {
+                events.add(event);
+            }
+        }
+        return events;
+    }
+
+    /**
+     * Returns true if the request of the event was deleted while the event was waiting in the queue.
+     * The JDK's JDI drops such events, but Eclipse's JDI still delivers them, without a request. Nobody is waiting for
+     * them any more, and a handler could stop the program for them. Only the VM events never need a request.
+     */
+    private static boolean isFromDeletedRequest(Event event) {
+        return event.request() == null && !(event instanceof VMStartEvent || event instanceof VMDeathEvent
+                || event instanceof VMDisconnectEvent);
     }
 
     @Override

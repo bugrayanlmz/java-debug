@@ -31,6 +31,7 @@ import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.ISourceLookUpProvider.MethodInvocation;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Arguments;
@@ -94,8 +95,9 @@ public class StepRequestHandler implements IDebugRequestHandler {
                 threadState.eventSubscription = context.getDebugSession().getEventHub().events()
                     .filter(debugEvent -> (debugEvent.event instanceof StepEvent && debugEvent.event.request().equals(threadState.pendingStepRequest))
                         || (debugEvent.event instanceof MethodExitEvent && debugEvent.event.request().equals(threadState.pendingMethodExitRequest))
-                        || debugEvent.event instanceof BreakpointEvent
-                        || debugEvent.event instanceof ExceptionEvent)
+                        || ((debugEvent.event instanceof BreakpointEvent || debugEvent.event instanceof ExceptionEvent)
+                            // They do not stop the program, so the step goes on.
+                            && !TracingService.isTracingEvent(debugEvent.event)))
                     .subscribe(debugEvent -> {
                         handleDebugEvent(debugEvent, context.getDebugSession(), context, threadState);
                     });

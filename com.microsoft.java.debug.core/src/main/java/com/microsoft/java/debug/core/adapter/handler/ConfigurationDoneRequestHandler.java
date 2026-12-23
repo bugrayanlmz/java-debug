@@ -97,6 +97,11 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
 
     private void handleDebugEvent(DebugEvent debugEvent, IDebugSession debugSession, IDebugAdapterContext context) {
         Event event = debugEvent.event;
+        if (TracingService.isTracingEvent(event)) {
+            // An exception must not stop the program because of a recording. And while recording, the JVM reports its
+            // end twice: for the tracing request and, as always, on its own.
+            return;
+        }
         boolean isImportantEvent = true;
         if (event instanceof VMStartEvent) {
             if (context.isVmStopOnEntry()) {
@@ -106,10 +111,6 @@ public class ConfigurationDoneRequestHandler implements IDebugRequestHandler {
                 });
             }
         } else if (event instanceof VMDeathEvent) {
-            if (TracingService.isTracingEvent(event)) {
-                // While recording, the JVM reports its end twice: for the tracing request and, as always, on its own.
-                return;
-            }
             vmHandler.disconnectVirtualMachine(event.virtualMachine());
             context.setVmTerminated();
             context.getProtocolServer().sendEvent(new Events.ExitedEvent(0));

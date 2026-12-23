@@ -18,6 +18,7 @@ import java.util.List;
 
 import org.apache.commons.lang3.StringUtils;
 
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.sun.jdi.ObjectCollectedException;
 import com.sun.jdi.ReferenceType;
 import com.sun.jdi.ThreadReference;
@@ -165,6 +166,8 @@ public class DebugSession implements IDebugSession {
 
         try {
             ArrayList<ExceptionRequest> legacy = new ArrayList<>(manager.exceptionRequests());
+            // A running ExplorViz recording needs its own exception request, whatever the user selects.
+            legacy.removeIf(TracingService::isTracingRequest);
             manager.deleteEventRequests(legacy);
             manager.deleteEventRequests(eventRequests);
         } catch (VMDisconnectedException ex) {

@@ -718,8 +718,12 @@ public class TracingService {
      * The handlers of the normal debugger must ignore such an event.
      */
     public static boolean isTracingEvent(Event event) {
-        EventRequest request = event.request();
-        return request != null && Boolean.TRUE.equals(request.getProperty(TRACING_PROPERTY));
+        return event.request() != null && isTracingRequest(event.request());
+    }
+
+    /** Returns true if ExplorViz tracing created the request, so only ExplorViz tracing may delete it. */
+    public static boolean isTracingRequest(EventRequest request) {
+        return Boolean.TRUE.equals(request.getProperty(TRACING_PROPERTY));
     }
 
     /**
