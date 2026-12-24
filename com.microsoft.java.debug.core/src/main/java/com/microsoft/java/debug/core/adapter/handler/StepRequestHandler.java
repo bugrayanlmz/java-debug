@@ -190,8 +190,12 @@ public class StepRequestHandler implements IDebugRequestHandler {
                     threadState.pendingMethodExitRequest.enable();
                 }
 
-                context.getThreadCache().removeEventThread(thread.uniqueID());
-                DebugUtility.resumeThread(thread);
+                boolean isSuspended = ThreadsRequestHandler.prepareResume(thread, context);
+                context.getThreadCache().removeEventThread(threadId);
+                context.getThreadCache().setThreadStoppedReason(threadId, null);
+                if (isSuspended) {
+                    DebugUtility.resumeThread(thread);
+                }
                 ThreadsRequestHandler.checkThreadRunningAndRecycleIds(thread, context);
             } catch (IncompatibleThreadStateException ex) {
                 // Roll back the Exception info if stepping fails.

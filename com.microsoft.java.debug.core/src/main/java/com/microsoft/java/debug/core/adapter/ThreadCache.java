@@ -34,7 +34,7 @@ public class ThreadCache {
     });
     private Map<Long, ThreadReference> eventThreads = new ConcurrentHashMap<>();
     private Map<Long, Set<String>> decompiledClassesByThread = new HashMap<>();
-    private Map<Long, String> threadStoppedReasons = new HashMap<>();
+    private Map<Long, String> threadStoppedReasons = new ConcurrentHashMap<>();
 
     public synchronized void resetThreads(List<ThreadReference> threads) {
         allThreads.clear();
@@ -148,6 +148,14 @@ public class ThreadCache {
         }
 
         threadStoppedReasons.put(threadId, reason);
+    }
+
+    /**
+     * Returns true if the client was told that this thread has stopped, and has not resumed it since then.
+     * A thread can also be suspended for a moment without this, e.g. for ExplorViz tracing.
+     */
+    public boolean isStoppedForClient(long threadId) {
+        return eventThreads.containsKey(threadId) || threadStoppedReasons.containsKey(threadId);
     }
 
     public void clearThreadStoppedState(long threadId) {

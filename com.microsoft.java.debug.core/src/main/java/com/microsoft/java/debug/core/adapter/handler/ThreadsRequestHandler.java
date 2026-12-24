@@ -29,6 +29,7 @@ import com.microsoft.java.debug.core.adapter.ErrorCode;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
 import com.microsoft.java.debug.core.adapter.IEvaluationProvider;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests;
@@ -160,12 +161,15 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
          * be resumed (through ThreadReference#resume() or VirtualMachine#resume()) the same number of times it has been suspended.
          */
         if (thread != null) {
-            context.getThreadCache().removeEventThread(arguments.threadId);
             context.getStepResultManager().removeMethodResult(arguments.threadId);
             context.getExceptionManager().removeException(arguments.threadId);
             allThreadsContinued = false;
+            boolean isSuspended = prepareResume(thread, context);
+            context.getThreadCache().removeEventThread(arguments.threadId);
             context.getThreadCache().clearThreadStoppedState(arguments.threadId);
-            DebugUtility.resumeThread(thread);
+            if (isSuspended) {
+                DebugUtility.resumeThread(thread);
+            }
             context.getStackFrameManager().clearStackFrames(thread);
             checkThreadRunningAndRecycleIds(thread, context);
         } else {
@@ -178,6 +182,29 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
         }
         response.body = new Responses.ContinueResponseBody(allThreadsContinued);
         return CompletableFuture.completedFuture(response);
+    }
+
+    /**
+     * ExplorViz: during a recording, a thread can also be suspended because its call stack still has to be read.
+     * If it were resumed too early, the stack would be wrong, so the recording ends first. It only goes on if the thread
+     * has stopped for the user and nothing else suspends it: such a thread cannot cause new events, and the EventHub
+     * tells the client about a stop after the tracing service has handled it.
+     * Call this before the stopped state of the thread is cleared.
+     *
+     * @return false if the thread is running. Do not resume it then, because it could be suspended in the meantime.
+     */
+    static boolean prepareResume(ThreadReference thread, IDebugAdapterContext context) {
+        int suspends;
+        try {
+            suspends = thread.suspendCount();
+        } catch (ObjectCollectedException ex) {
+            // The thread has ended.
+            return false;
+        }
+        if (suspends > 1 || suspends == 1 && !context.getThreadCache().isStoppedForClient(thread.uniqueID())) {
+            context.stopTracingForDebuggerOperation(TracingService.REASON_UNSAFE_RESUME);
+        }
+        return suspends > 0;
     }
 
     private CompletableFuture<Response> resumeAll(Requests.ThreadOperationArguments arguments, Response response, IDebugAdapterContext context) {
@@ -200,6 +227,8 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
     }
 
     private CompletableFuture<Response> resumeOthers(Requests.ThreadOperationArguments arguments, Response response, IDebugAdapterContext context) {
+        // ExplorViz: this resumes every suspended thread, whatever it is waiting for.
+        context.stopTracingForDebuggerOperation(TracingService.REASON_UNSAFE_RESUME);
         List<ThreadReference> threads = context.getThreadCache().visibleThreads(context);
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         for (ThreadReference thread : threads) {
@@ -261,6 +290,8 @@ public class ThreadsRequestHandler implements IDebugRequestHandler {
     }
 
     private static void resumeVM(IDebugAdapterContext context) {
+        // ExplorViz: this resumes every suspended thread, whatever it is waiting for.
+        context.stopTracingForDebuggerOperation(TracingService.REASON_UNSAFE_RESUME);
         List<ThreadReference> visibleThreads = context.getThreadCache().visibleThreads(context);
         context.getThreadCache().clearEventThread();
 

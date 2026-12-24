@@ -34,11 +34,14 @@ import com.microsoft.java.debug.core.protocol.Requests.ExceptionInfoArguments;
 import com.microsoft.java.debug.core.protocol.Responses;
 import com.microsoft.java.debug.core.protocol.Types.ExceptionBreakMode;
 import com.sun.jdi.ClassNotLoadedException;
+import com.sun.jdi.ClassType;
+import com.sun.jdi.Field;
 import com.sun.jdi.IncompatibleThreadStateException;
 import com.sun.jdi.InvalidTypeException;
 import com.sun.jdi.InvocationException;
 import com.sun.jdi.Method;
 import com.sun.jdi.ObjectReference;
+import com.sun.jdi.StringReference;
 import com.sun.jdi.ThreadReference;
 import com.sun.jdi.Value;
 
@@ -78,7 +81,10 @@ public class ExceptionInfoRequestHandler implements IDebugRequestHandler {
 
         String typeName = jdiException.exception.type().name();
         String exceptionToString = typeName;
-        if (toStringMethod != null) {
+        if (!context.allowsAutomaticEvaluation()) {
+            // ExplorViz: VS Code asks for this at every exception breakpoint, so it must not end the recording.
+            exceptionToString = describeWithoutEvaluation(jdiException.exception);
+        } else if (toStringMethod != null) {
             context.stopTracingForDebuggerOperation(TracingService.REASON_DEBUGGER_EVALUATION);
             try {
                 Value returnValue = jdiException.exception.invokeMethod(thread, toStringMethod, Collections.EMPTY_LIST, ObjectReference.INVOKE_SINGLE_THREADED);
@@ -101,5 +107,21 @@ public class ExceptionInfoRequestHandler implements IDebugRequestHandler {
         response.body = new Responses.ExceptionInfoResponse(typeName, exceptionToString,
                 jdiException.isUncaught ? ExceptionBreakMode.USERUNHANDLED : ExceptionBreakMode.ALWAYS);
         return CompletableFuture.completedFuture(response);
+    }
+
+    /**
+     * Returns the same text as Throwable.toString(), but only reads the message and runs no code of the program.
+     * A message that the exception creates in an own getMessage() or toString() is missing.
+     */
+    private static String describeWithoutEvaluation(ObjectReference exception) {
+        // Look the field up in Throwable, because a subclass can have a field with the same name.
+        ClassType type = (ClassType) exception.referenceType();
+        while (type != null && !"java.lang.Throwable".equals(type.name())) {
+            type = type.superclass();
+        }
+        Field field = type == null ? null : type.fieldByName("detailMessage");
+        Value message = field == null ? null : exception.getValue(field);
+        String typeName = exception.referenceType().name();
+        return message instanceof StringReference ? typeName + ": " + ((StringReference) message).value() : typeName;
     }
 }

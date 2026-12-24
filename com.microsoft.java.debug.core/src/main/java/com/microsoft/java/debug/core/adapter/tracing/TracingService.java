@@ -88,6 +88,8 @@ public class TracingService {
     public static final String REASON_RESTART_FRAME = "restart_frame";
     /** The debugger is about to replace classes, which can also remove frames from the stacks. */
     public static final String REASON_HOT_CODE_REPLACE = "hot_code_replace";
+    /** The debugger is about to resume a thread that may still have to wait until its call stack has been read. */
+    public static final String REASON_UNSAFE_RESUME = "unsafe_resume";
 
     /** The result of {@link #stop()}. Except for NOT_RECORDING, the recording has ended in every case. */
     public enum StopResult {

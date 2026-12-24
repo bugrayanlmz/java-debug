@@ -88,7 +88,16 @@ class FakeDebuggee {
         VirtualMachine vm = fake(VirtualMachine.class, (proxy, method, args) ->
                 "canPopFrames".equals(method.getName()) ? true : manager);
         IEventHub eventHub = fake(IEventHub.class, (proxy, method, args) -> events);
-        return fake(IDebugSession.class, (proxy, method, args) -> "getVM".equals(method.getName()) ? vm : eventHub);
+        return fake(IDebugSession.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "getVM":
+                    return vm;
+                case "shouldSuspendAllThreads":
+                    return false;
+                default:
+                    return eventHub;
+            }
+        });
     }
 
     private <T extends EventRequest> T addRequest(Class<T> type) {

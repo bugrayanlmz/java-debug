@@ -44,6 +44,7 @@ import com.microsoft.java.debug.core.adapter.IStepResultManager;
 import com.microsoft.java.debug.core.adapter.ProviderContext;
 import com.microsoft.java.debug.core.adapter.RecyclableObjectPool;
 import com.microsoft.java.debug.core.adapter.ThreadCache;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
@@ -73,11 +74,13 @@ public class TerminateRequestHandlerTest extends EasyMockSupport {
 
         expect(context.isAttached()).andReturn(false);
         expect(context.getDebugSession()).andReturn(debugSession);
+        expect(context.getTracingService()).andReturn(null);
         expect(context.getStepResultManager()).andReturn(stepResultManager);
         stepResultManager.removeAllMethodResults();
         expect(context.getExceptionManager()).andReturn(exceptionManager);
         exceptionManager.removeAllExceptions();
         expect(context.getThreadCache()).andReturn(threadCache);
+        context.stopTracingForDebuggerOperation(TracingService.REASON_UNSAFE_RESUME);
         expect(context.getThreadCache()).andReturn(threadCache);
         expect(context.getThreadCache()).andReturn(threadCache);
         expect(context.getDebugSession()).andReturn(debugSession);

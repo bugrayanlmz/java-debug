@@ -18,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 import com.microsoft.java.debug.core.IDebugSession;
 import com.microsoft.java.debug.core.adapter.IDebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IDebugRequestHandler;
+import com.microsoft.java.debug.core.adapter.tracing.TracingService;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Arguments;
 import com.microsoft.java.debug.core.protocol.Requests.Command;
@@ -37,6 +38,11 @@ public class TerminateRequestHandler implements IDebugRequestHandler {
 
         IDebugSession debugSession = context.getDebugSession();
         if (debugSession != null) {
+            TracingService tracing = context.getTracingService();
+            if (tracing != null) {
+                // ExplorViz: the user ends the session, so this is not an unsafe resume that needs an explanation.
+                tracing.terminate(TracingService.REASON_VM_DISCONNECTED);
+            }
             ThreadsRequestHandler.resumeAllThreads(context);
             debugSession.terminate();
         } else {

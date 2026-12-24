@@ -42,6 +42,7 @@ import com.microsoft.java.debug.core.adapter.handler.RestartFrameHandler;
 import com.microsoft.java.debug.core.adapter.handler.SetBreakpointsRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.SetDataBreakpointsRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.SetFunctionBreakpointsRequestHandler;
+import com.microsoft.java.debug.core.adapter.handler.ThreadsRequestHandler;
 import com.microsoft.java.debug.core.adapter.handler.VariablesRequestHandler;
 import com.microsoft.java.debug.core.adapter.variables.StackFrameReference;
 import com.microsoft.java.debug.core.adapter.variables.VariableProxy;
@@ -236,6 +237,55 @@ public class DebuggerOperationsTest extends BaseJdiTestCase {
         } catch (CompletionException e) {
             // Expected.
         }
+    }
+
+    @Test(timeout = 20000)
+    public void continueKeepsTheRecordingIfTheThreadStoppedForTheUser() throws Exception {
+        assertEquals("nothing to resume", 0, continueThread(0, false));
+        // The state is a leftover, e.g. of a second click on Continue.
+        assertEquals("nothing to resume", 0, continueThread(0, true));
+        assertTrue(context.getTracingService().isRecording());
+        assertEquals(1, continueThread(1, true));
+        assertEquals(Boolean.TRUE, recordingDuringOperation.poll());
+        assertFalse("Continue clears the state.", context.getThreadCache().isStoppedForClient(1));
+        assertTrue(context.getTracingService().isRecording());
+    }
+
+    @Test(timeout = 20000)
+    public void continueEndsTheRecordingIfTheThreadDidNotStopForTheUser() throws Exception {
+        assertEquals(1, continueThread(1, false));
+        assertStoppedBefore("unsafe_resume");
+    }
+
+    @Test(timeout = 20000)
+    public void continueEndsTheRecordingIfTheThreadIsSuspendedTwice() throws Exception {
+        assertEquals(2, continueThread(2, true));
+        assertStoppedBefore("unsafe_resume");
+    }
+
+    /** Returns how often the thread was resumed. */
+    private int continueThread(int suspendCount, boolean stoppedForUser) {
+        int[] remaining = {suspendCount};
+        ThreadReference thread = fake(ThreadReference.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "uniqueID":
+                    return 1L;
+                case "suspendCount":
+                    return remaining[0];
+                case "resume":
+                    recordingDuringOperation.add(context.getTracingService().isRecording());
+                    remaining[0]--;
+                    return null;
+                default:
+                    throw new UnsupportedOperationException(method.getName());
+            }
+        });
+        context.getThreadCache().resetThreads(Collections.singletonList(thread));
+        context.getThreadCache().setThreadStoppedReason(1, stoppedForUser ? "pause" : null);
+        Requests.ContinueArguments arguments = new Requests.ContinueArguments();
+        arguments.threadId = 1;
+        handle(new ThreadsRequestHandler(), Command.CONTINUE, arguments);
+        return suspendCount - remaining[0];
     }
 
     @Test(timeout = 20000)
