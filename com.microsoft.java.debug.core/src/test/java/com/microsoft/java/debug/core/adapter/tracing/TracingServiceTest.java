@@ -31,6 +31,7 @@ import com.sun.jdi.Method;
 import com.sun.jdi.ThreadReference;
 import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.event.MethodEntryEvent;
+import com.sun.jdi.request.BreakpointRequest;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.ExceptionRequest;
 import com.sun.jdi.request.MethodEntryRequest;
@@ -726,6 +727,125 @@ public class TracingServiceTest {
         List<EventRequest> requests = debuggee.requestsNow();
         requests.removeIf(request -> !type.isInstance(request));
         return requests.get(requests.size() - 1);
+    }
+
+    @Test
+    public void caughtExceptionEndsOnlyTheCallsThatAreGone() throws Exception {
+        long worker = 2;
+        assertTrue(service.start(CONFIGURATION));
+        int requests = debuggee.requestsNow().size();
+        debuggee.enter(MAIN, outer);
+        debuggee.enter(MAIN, inner);
+        debuggee.enter(MAIN, inner);
+        long beforeException = System.currentTimeMillis();
+        debuggee.caughtException(MAIN, outer, inner, inner);
+        EventRequest breakpoint = lastRequest(BreakpointRequest.class);
+        // Other threads go on in the meantime, and can have an exception too.
+        debuggee.enter(worker, outer);
+        debuggee.caughtException(worker, outer);
+        EventRequest workerBreakpoint = lastRequest(BreakpointRequest.class);
+        debuggee.breakpoint(workerBreakpoint, worker, outer);
+        debuggee.exit(worker, outer);
+        long afterException = System.currentTimeMillis();
+        Thread.sleep(20);
+        debuggee.breakpoint(breakpoint, MAIN, outer, inner);
+        assertEquals("The breakpoints are only temporary.", requests, debuggee.requestsNow().size());
+        debuggee.exit(MAIN, inner);
+        debuggee.exit(MAIN, outer);
+        assertEquals(StopResult.STOPPED, service.stop());
+
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals("demo.Demo.outer,demo.Demo.inner,demo.Demo.inner,demo.Demo.outer", names(spans));
+        SpanData failed = spans.get(1);
+        assertEquals(StatusData.error(), failed.getStatus());
+        long end = TimeUnit.NANOSECONDS.toMillis(failed.getEndEpochNanos());
+        assertTrue("The call ended with the exception, not at the breakpoint.",
+                end >= beforeException && end <= afterException);
+        for (SpanData span : spans) {
+            assertEquals(Boolean.FALSE, span.getAttributes().get(TracingService.PARTIAL_END));
+            assertEquals(span == failed ? StatusData.error() : StatusData.unset(), span.getStatus());
+        }
+    }
+
+    @Test
+    public void unexpectedEventsBeforeTheCatchBlockEndTheRecordingOfTheThread() {
+        List<Runnable> unexpected = List.of(
+            () -> debuggee.enter(MAIN, inner),
+            () -> debuggee.exit(MAIN, inner),
+            () -> debuggee.caughtException(MAIN, outer, inner),
+            () -> debuggee.uncaughtException(MAIN, outer, inner),
+            // The breakpoint is reached, but with another call stack.
+            () -> debuggee.breakpoint(lastRequest(BreakpointRequest.class), MAIN, inner),
+            () -> debuggee.breakpoint(lastRequest(BreakpointRequest.class), MAIN, outer, inner, inner));
+        for (Runnable event : unexpected) {
+            assertTrue(service.start(CONFIGURATION));
+            int requests = debuggee.requestsNow().size();
+            debuggee.enter(MAIN, outer);
+            debuggee.enter(MAIN, inner);
+            debuggee.caughtException(MAIN, outer, inner);
+            EventRequest breakpoint = lastRequest(BreakpointRequest.class);
+            event.run();
+            assertEquals(requests, debuggee.requestsNow().size());
+            // Too late, and the thread is not recorded any more.
+            debuggee.breakpoint(breakpoint, MAIN, outer);
+            debuggee.exit(MAIN, outer);
+            assertEquals(StopResult.STOPPED, service.stop());
+        }
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals(2 * unexpected.size(), spans.size());
+        spans.forEach(span -> assertPartial(span, "exception_reconciliation_failed"));
+    }
+
+    @Test
+    public void unreachedCatchBreakpointIsDeleted() {
+        assertTrue(service.start(CONFIGURATION));
+        int requests = debuggee.requestsNow().size();
+        debuggee.enter(MAIN, outer);
+        debuggee.caughtException(MAIN, outer);
+        debuggee.threadDeath(MAIN);
+        assertEquals("The thread has ended.", requests, debuggee.requestsNow().size());
+
+        debuggee.enter(MAIN, outer);
+        debuggee.caughtException(MAIN, outer);
+        EventRequest breakpoint = lastRequest(BreakpointRequest.class);
+        assertEquals(StopResult.STOPPED, service.stop());
+        assertTrue("The recording has ended.", debuggee.requestsNow().isEmpty());
+        // An event that was still in the queue must not change the next recording.
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.breakpoint(breakpoint, MAIN);
+        debuggee.exit(MAIN, outer);
+        assertEquals(StopResult.STOPPED, service.stop());
+
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertPartial(spans.get(0), "thread_terminated");
+        assertPartial(spans.get(1), "recording_stopped");
+        assertEquals(StatusData.unset(), spans.get(2).getStatus());
+        assertEquals(Boolean.FALSE, spans.get(2).getAttributes().get(TracingService.PARTIAL_END));
+    }
+
+    @Test
+    public void failedCatchBreakpointEndsTheRecordingOfTheThread() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.beforeBreakpoint = () -> {
+            throw new IllegalStateException("no breakpoint");
+        };
+        debuggee.enter(MAIN, outer);
+        debuggee.caughtException(MAIN, outer);
+        assertEquals(StopResult.STOPPED, service.stop());
+        assertPartial(allSpansAfterSessionEnd().get(0), "exception_reconciliation_failed");
+    }
+
+    @Test
+    public void exceptionCaughtByAClassLoaderDoesNotEndTheRecording() {
+        Method loadClass = FakeDebuggee.method("java.lang.ClassLoader", "loadClass");
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.caughtException(MAIN, outer, loadClass, loadClass);
+        debuggee.breakpoint(lastRequest(BreakpointRequest.class), MAIN, outer, loadClass);
+        debuggee.exit(MAIN, outer);
+        assertEquals(StopResult.STOPPED, service.stop());
+        assertEquals(StatusData.unset(), allSpansAfterSessionEnd().get(0).getStatus());
     }
 
     @Test

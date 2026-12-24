@@ -193,7 +193,7 @@ final class TracingTestHelper {
     }
 
     /** InMemorySpanExporter forgets its spans at shutdown, and the tracing service shuts it down when the program ends. */
-    private static final class SnapshotExporter implements SpanExporter {
+    static final class SnapshotExporter implements SpanExporter {
         final CountDownLatch shutdown = new CountDownLatch(1);
         volatile List<SpanData> spans;
         private final InMemorySpanExporter delegate = InMemorySpanExporter.create();

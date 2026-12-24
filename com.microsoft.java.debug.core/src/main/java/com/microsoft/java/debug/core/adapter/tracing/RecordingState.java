@@ -29,6 +29,10 @@ class RecordingState {
     // Their method events are ignored until the thread dies or the recording ends.
     final Set<Long> invalidThreadIds = new HashSet<>();
 
+    // Threads on the way to a catch block (key: thread id), at most one observation per thread. No other event of the
+    // thread is expected before its breakpoint is reached.
+    final Map<Long, PendingCatchObservation> pendingCatchBreakpoints = new HashMap<>();
+
     // Threads that an uncaught exception is ending, with the additional method entry requests for each of them.
     // The JVM reports no method exits any more, see TracingService.observeUncaughtExceptionHandler.
     final Map<Long, List<EventRequest>> failedThreads = new HashMap<>();

@@ -18,9 +18,15 @@ import com.microsoft.java.debug.core.adapter.DebugAdapterContext;
 import com.microsoft.java.debug.core.adapter.IVirtualMachineManagerProvider;
 import com.microsoft.java.debug.core.adapter.ProviderContext;
 import com.microsoft.java.debug.core.adapter.handler.ConfigurationDoneRequestHandler;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.CaughtExceptionExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.CaughtInSameMethodExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.FinallyAndRethrowExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.LibraryExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.MissingClassExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.NestedCallsExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.RecursiveCallsExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.RecursiveExceptionExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.SynchronizedExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtInitializerExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtLibraryExceptionExample;
@@ -57,6 +63,90 @@ public class TracingIntegrationTest {
                 "          factorial",
                 "  done"),
                 tree(RecursiveCallsExample.class, runTracingTest(RecursiveCallsExample.class)));
+    }
+
+    @Test(timeout = 60000)
+    public void exceptionCaughtByACaller() throws Exception {
+        assertEquals(lines(
+                "main",
+                "  process ERROR",
+                "    validate ERROR",
+                "  recover"),
+                tree(CaughtExceptionExample.class, runTracingTest(CaughtExceptionExample.class)));
+    }
+
+    @Test(timeout = 60000)
+    public void exceptionCaughtInTheSameMethod() throws Exception {
+        assertEquals(lines(
+                "main",
+                "  throwAndCatch",
+                "    recover",
+                "  catchFromLibrary",
+                "    recover",
+                "  done"),
+                tree(CaughtInSameMethodExample.class, runTracingTest(CaughtInSameMethodExample.class)));
+    }
+
+    @Test(timeout = 60000)
+    public void exceptionInRecursiveCalls() throws Exception {
+        assertEquals(lines(
+                "main",
+                "  descend",
+                "    descend",
+                "      descend ERROR",
+                "        descend ERROR",
+                "          descend ERROR",
+                "      done",
+                "  done"),
+                tree(RecursiveExceptionExample.class, runTracingTest(RecursiveExceptionExample.class)));
+    }
+
+    @Test(timeout = 60000)
+    public void finallyAndRethrownExceptions() throws Exception {
+        assertEquals(lines(
+                "main ERROR",
+                "  withFinally ERROR",
+                "    replaceException ERROR",
+                "      fail ERROR",
+                "      describe",
+                "    cleanUp",
+                "  recover",
+                "  withFinally ERROR",
+                "    replaceException ERROR",
+                "      fail ERROR",
+                "      describe",
+                "    cleanUp"),
+                tree(FinallyAndRethrowExample.class, runTracingTest(FinallyAndRethrowExample.class)));
+    }
+
+    @Test(timeout = 60000)
+    public void exceptionInSynchronizedCode() throws Exception {
+        assertEquals(lines(
+                "<clinit>",
+                "main",
+                "  synchronizedBlock ERROR",
+                "    synchronizedMethod ERROR",
+                "  recover",
+                "  synchronizedBlock ERROR",
+                "    synchronizedMethod ERROR",
+                "  recover"),
+                tree(SynchronizedExample.class, runTracingTest(SynchronizedExample.class)));
+    }
+
+    @Test(timeout = 60000)
+    public void exceptionsAcrossLibraryMethods() throws Exception {
+        assertEquals(lines(
+                "main",
+                "  callLibrary ERROR",
+                "    Action.<init>",
+                "    Action.accept ERROR",
+                "  recover",
+                "  Task.<init>",
+                // The compiler adds a second call(), because Callable.call() returns an Object.
+                "  Task.call ERROR",
+                "    Task.call ERROR",
+                "  recover"),
+                tree(LibraryExceptionExample.class, runTracingTest(LibraryExceptionExample.class)));
     }
 
     @Test(timeout = 60000)
@@ -113,6 +203,16 @@ public class TracingIntegrationTest {
     public void missingClassIsNotTakenForAnUncaughtException() throws Exception {
         assertEquals(lines(
                 "main partial:exception_reconciliation_failed",
+                "  deleteOnExit",
+                "    deleteOnExit",
+                "      deleteOnExit",
+                "        deleteOnExit",
+                "          deleteOnExit",
+                "            deleteOnExit",
+                "              deleteOnExit",
+                "                deleteOnExit",
+                "                  deleteOnExit",
+                "                    deleteOnExit",
                 "  Task.<init>",
                 "  Task.run partial:exception_reconciliation_failed"),
                 tree(MissingClassExample.class, runTracingTest(MissingClassExample.class, "a class is being loaded")));

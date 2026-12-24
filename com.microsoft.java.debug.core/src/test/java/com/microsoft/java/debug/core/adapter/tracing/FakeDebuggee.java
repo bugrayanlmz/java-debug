@@ -24,12 +24,14 @@ import com.sun.jdi.request.ExceptionRequest;
 import com.sun.jdi.StackFrame;
 import com.sun.jdi.ThreadReference;
 import com.sun.jdi.VirtualMachine;
+import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.Event;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.ThreadDeathEvent;
 import com.sun.jdi.event.VMDeathEvent;
 import com.sun.jdi.event.VMDisconnectEvent;
+import com.sun.jdi.request.BreakpointRequest;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.MethodEntryRequest;
@@ -52,6 +54,8 @@ class FakeDebuggee {
 
     /** Runs before requests are deleted, e.g. to keep STOP in its cleanup phase or to let the deletion fail. */
     volatile Runnable beforeDelete = () -> { };
+    /** Runs before a breakpoint is created, e.g. to let that fail. */
+    volatile Runnable beforeBreakpoint = () -> { };
     /** Runs before a method entry request is created, e.g. to let START fail or to keep it in STARTING. */
     volatile Runnable beforeCreate = () -> { };
 
@@ -63,6 +67,9 @@ class FakeDebuggee {
                     return addRequest(MethodEntryRequest.class);
                 case "createMethodExitRequest":
                     return addRequest(MethodExitRequest.class);
+                case "createBreakpointRequest":
+                    beforeBreakpoint.run();
+                    return addRequest(BreakpointRequest.class);
                 case "createExceptionRequest":
                     return addRequest(ExceptionRequest.class);
                 case "createVMDeathRequest":
@@ -148,6 +155,19 @@ class FakeDebuggee {
 
     void uncaughtException(ThreadReference thread) {
         send(exceptionEvent(request(ExceptionRequest.class), thread, null));
+    }
+
+    /** An exception that will be caught, as far as the JVM knows. */
+    void caughtException(long threadId, Method... bottomToTop) {
+        send(exceptionEvent(request(ExceptionRequest.class), suspendedThread(threadId, bottomToTop),
+                fake(Location.class, (proxy, method, args) -> null)));
+    }
+
+    /** The thread reaches a breakpoint. The last of these methods is the one with the breakpoint. */
+    void breakpoint(EventRequest request, long threadId, Method... bottomToTop) {
+        ThreadReference thread = suspendedThread(threadId, bottomToTop);
+        send(fake(BreakpointEvent.class,
+                (proxy, method, args) -> "request".equals(method.getName()) ? request : thread));
     }
 
     ExceptionEvent exceptionEvent(EventRequest request, ThreadReference thread, Location catchLocation) {

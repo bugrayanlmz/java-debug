@@ -42,6 +42,7 @@ import com.microsoft.java.debug.core.protocol.Types;
 import com.sun.jdi.Location;
 import com.sun.jdi.ReferenceType;
 import com.sun.jdi.ThreadReference;
+import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.ClassPrepareEvent;
 import com.sun.jdi.event.Event;
 import com.sun.jdi.event.ExceptionEvent;
@@ -49,12 +50,13 @@ import com.sun.jdi.event.LocatableEvent;
 import com.sun.jdi.request.BreakpointRequest;
 import com.sun.jdi.request.ClassPrepareRequest;
 import com.sun.jdi.request.EventRequest;
-import com.sun.jdi.request.ExceptionRequest;
+
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 
 /**
  * The normal debugger must not notice the exception and breakpoint requests of ExplorViz tracing. The tests use the
- * real handlers and a real JVM. They create the tracing requests themselves, like a recording does: one exception
- * request, and a breakpoint where the exception is caught.
+ * real handlers, a real JVM and a real recording. It creates one exception request, and a breakpoint where the exception
+ * of the program is caught.
  */
 public class TracingEventIsolationTest {
     private static final String PROGRAM = CaughtExceptionExample.class.getName();
@@ -65,6 +67,8 @@ public class TracingEventIsolationTest {
     /** Tracing events that arrived in the same event set as an event of the normal debugger. */
     private final List<String> sharedSets = new CopyOnWriteArrayList<>();
     private final CountDownLatch ended = new CountDownLatch(1);
+    private final TracingTestHelper.SnapshotExporter exporter = new TracingTestHelper.SnapshotExporter();
+    private TracingService recording;
     private IDebugSession session;
     private DebugAdapterContext context;
     private volatile Consumer<ThreadReference> afterStop = DebugUtility::resumeThread;
@@ -91,28 +95,28 @@ public class TracingEventIsolationTest {
         }), providers);
         session = TracingTestHelper.launch(CaughtExceptionExample.class);
         context.setDebugSession(session);
+        // Not the tracing service of the context, because that one exports to a collector.
+        recording = new TracingService(session, "test-run",
+                () -> new TelemetryExporter(TelemetrySettings.defaults(), "test-run", exporter, SimpleSpanProcessor::create),
+                (isRecording, reason) -> { });
+        assertTrue(recording.start(TracingConfiguration.of(new String[] {PROGRAM}, new String[0])));
         session.getEventHub().events().subscribe(debugEvent -> {
             Event event = debugEvent.event;
             if (event instanceof LocatableEvent) {
                 lastThread = ((LocatableEvent) event).thread();
                 lastLocation = ((LocatableEvent) event).location();
             }
-            if (TracingService.isTracingEvent(event)) {
+            boolean isExceptionOrBreakpoint = event instanceof ExceptionEvent || event instanceof BreakpointEvent;
+            // Only the exception of the program, not those that the JDK throws and catches at startup.
+            if (isExceptionOrBreakpoint && TracingService.isTracingEvent(event)
+                    && lastLocation.declaringType().name().equals(PROGRAM)) {
                 String name = event instanceof ExceptionEvent ? "exception" : "breakpoint";
                 tracingEvents.add(name);
                 if (debugEvent.eventSet.stream().anyMatch(other -> !TracingService.isTracingEvent(other))) {
                     sharedSets.add(name);
                 }
             }
-            if (event instanceof ExceptionEvent && TracingService.isTracingEvent(event)) {
-                enableTracing(createBreakpoint(((ExceptionEvent) event).catchLocation()));
-            }
         }, error -> ended.countDown(), ended::countDown);
-
-        // Only the exception of the program, not those that the JDK throws and catches at startup.
-        ExceptionRequest exception = session.getVM().eventRequestManager().createExceptionRequest(null, true, true);
-        exception.addClassFilter(PROGRAM);
-        enableTracing(exception);
 
         // The SetBreakpoints handler listens to breakpoint events from its first request on.
         Requests.SetBreakpointArguments breakpoints = new Requests.SetBreakpointArguments();
@@ -123,6 +127,7 @@ public class TracingEventIsolationTest {
 
     @After
     public void endSession() throws Exception {
+        recording.terminate(TracingService.REASON_VM_DISCONNECTED);
         TracingTestHelper.end(session);
     }
 
@@ -164,6 +169,10 @@ public class TracingEventIsolationTest {
     private void runToTheEnd() throws InterruptedException {
         handle(new ConfigurationDoneRequestHandler(), Command.CONFIGURATIONDONE, null);
         assertTrue("The program did not end, stops: " + stops, ended.await(20, TimeUnit.SECONDS));
+        assertTrue(exporter.shutdown.await(20, TimeUnit.SECONDS));
+        // The recording is the same, whatever the user does.
+        assertEquals(TracingTestHelper.lines("main", "  process ERROR", "    validate ERROR", "  recover"),
+                TracingTestHelper.tree(CaughtExceptionExample.class, exporter.spans));
     }
 
     private void handle(IDebugRequestHandler handler, Command command, Arguments arguments) {
@@ -210,11 +219,5 @@ public class TracingEventIsolationTest {
         BreakpointRequest request = session.getVM().eventRequestManager().createBreakpointRequest(location);
         request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
         return request;
-    }
-
-    private static void enableTracing(EventRequest request) {
-        request.putProperty(TracingService.TRACING_PROPERTY, Boolean.TRUE);
-        request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
-        request.enable();
     }
 }
