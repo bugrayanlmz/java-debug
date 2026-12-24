@@ -1,7 +1,9 @@
 package com.microsoft.java.debug.core.adapter.tracing;
 
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -18,9 +20,13 @@ import java.util.stream.Collectors;
 import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.DebugEvent;
 import com.microsoft.java.debug.core.IDebugSession;
+import com.sun.jdi.IncompatibleThreadStateException;
 import com.sun.jdi.Method;
+import com.sun.jdi.ObjectCollectedException;
+import com.sun.jdi.ThreadReference;
 import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.event.Event;
+import com.sun.jdi.event.ExceptionEvent;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.ThreadDeathEvent;
@@ -28,6 +34,7 @@ import com.sun.jdi.event.VMDeathEvent;
 import com.sun.jdi.event.VMDisconnectEvent;
 import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.EventRequestManager;
+import com.sun.jdi.request.ExceptionRequest;
 import com.sun.jdi.request.MethodEntryRequest;
 import com.sun.jdi.request.MethodExitRequest;
 import com.sun.jdi.request.VMDeathRequest;
@@ -35,6 +42,7 @@ import com.sun.jdi.request.VMDeathRequest;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
+import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.reactivex.disposables.Disposable;
@@ -60,6 +68,10 @@ public class TracingService {
     /** Why a span was ended without an observed method end (only set when partial_end is true). */
     static final AttributeKey<String> PARTIAL_END_REASON = AttributeKey.stringKey("explorviz.partial_end_reason");
     static final String REASON_STACK_MISMATCH = "stack_mismatch";
+    /** An exception occurred, but it is not certain which method calls it ends. */
+    static final String REASON_EXCEPTION_RECONCILIATION_FAILED = "exception_reconciliation_failed";
+    /** The JVM did not report the end of the method. The span ends when the method was no longer on the call stack. */
+    static final String REASON_METHOD_EXIT_MISSING = "method_exit_missing";
     static final String REASON_THREAD_TERMINATED = "thread_terminated";
     static final String REASON_RECORDING_STOPPED = "recording_stopped";
     static final String REASON_VM_TERMINATED = "vm_terminated";
@@ -453,16 +465,14 @@ public class TracingService {
      * JDI combines several addClassFilter() calls on one request with AND, so each include needs its own pair.
      * A pair also excludes the includes of all earlier pairs, so a class that matches several includes
      * is reported only once (by the first matching pair).
-     * One more request makes the JVM wait at its end.
+     * One more request reports the exceptions of all classes, and another one makes the JVM wait at its end.
      */
     private void createRequests(RecordingState recording) {
         EventRequestManager manager = debugSession.getVM().eventRequestManager();
         List<String> includes = recording.configuration.getIncludes();
-        List<String> excludes = recording.configuration.getExcludes();
 
         for (int i = 0; i < includes.size(); i++) {
-            List<String> pairExcludes = new ArrayList<>(includes.subList(0, i));
-            pairExcludes.addAll(excludes);
+            List<String> pairExcludes = pairExcludes(recording.configuration, i);
 
             MethodEntryRequest entry = manager.createMethodEntryRequest();
             recording.ownedRequests.add(entry);
@@ -476,11 +486,24 @@ public class TracingService {
             mark(exit, recording, EventRequest.SUSPEND_NONE);
         }
 
+        // Without class filters: an exception of a library can end recorded methods too. The thread has to wait, so its
+        // call stack can be read before the exception changes it.
+        ExceptionRequest exception = manager.createExceptionRequest(null, true, true);
+        recording.ownedRequests.add(exception);
+        mark(exception, recording, EventRequest.SUSPEND_EVENT_THREAD);
+
         // Keeps the JVM alive at its very end until the EventHub has passed on all earlier events. Without this, the last
         // method events (all of them in a short program) are lost: JDI cannot look up their methods in a JVM that is gone.
         VMDeathRequest death = manager.createVMDeathRequest();
         recording.ownedRequests.add(death);
         mark(death, recording, EventRequest.SUSPEND_ALL);
+    }
+
+    /** The exclude filters of the request pair for the include filter with this index. */
+    private static List<String> pairExcludes(TracingConfiguration configuration, int index) {
+        List<String> pairExcludes = new ArrayList<>(configuration.getIncludes().subList(0, index));
+        pairExcludes.addAll(configuration.getExcludes());
+        return pairExcludes;
     }
 
     private static void applyFilters(String include, List<String> excludes,
@@ -496,6 +519,23 @@ public class TracingService {
         request.setSuspendPolicy(suspendPolicy);
         request.putProperty(TRACING_PROPERTY, Boolean.TRUE);
         request.putProperty(GENERATION_PROPERTY, recording.generation);
+    }
+
+    /** Deletes the requests that were only needed for this thread, if there are any. */
+    private void deleteThreadRequests(RecordingState recording, long threadId) {
+        List<EventRequest> requests = recording.failedThreads.remove(threadId);
+        if (requests == null) {
+            return;
+        }
+        try {
+            debugSession.getVM().eventRequestManager().deleteEventRequests(requests);
+            recording.ownedRequests.removeAll(requests);
+        } catch (VMDisconnectedException e) {
+            // The JVM is gone, so its requests are gone too.
+        } catch (RuntimeException e) {
+            // They are still in ownedRequests, so the end of the recording tries it again.
+            logger.log(Level.WARNING, "ExplorViz tracing could not delete the JDI requests of thread " + threadId, e);
+        }
     }
 
     /** Returns false if the requests could not be deleted. */
@@ -533,6 +573,14 @@ public class TracingService {
             if (event instanceof MethodEntryEvent || event instanceof MethodExitEvent
                     || event instanceof ThreadDeathEvent) {
                 onRecordingEvent(event);
+            } else if (event instanceof ExceptionEvent) {
+                if (isTracingEvent(event)) {
+                    try {
+                        onRecordingEvent(event);
+                    } finally {
+                        releaseException(debugEvent);
+                    }
+                }
             } else if (event instanceof VMDeathEvent) {
                 terminate(REASON_VM_TERMINATED);
             } else if (event instanceof VMDisconnectEvent) {
@@ -561,6 +609,8 @@ public class TracingService {
             } else if (isOwnedBy(recording, event.request())) {
                 if (event instanceof MethodEntryEvent) {
                     onMethodEntry(recording, (MethodEntryEvent) event);
+                } else if (event instanceof ExceptionEvent) {
+                    onException(recording, (ExceptionEvent) event);
                 } else {
                     onMethodExit(recording, (MethodExitEvent) event);
                 }
@@ -579,6 +629,13 @@ public class TracingService {
             return;
         }
         Method method = event.method();
+        List<EventRequest> handlerRequests = recording.failedThreads.get(threadId);
+        if (handlerRequests != null && !(handlerRequests.contains(event.request())
+                && endCallsWithoutExit(recording, event))) {
+            // This event does not suspend the thread, but the one from handlerRequests in the same event set does.
+            // Or the thread is not recorded any more.
+            return;
+        }
         Deque<ActiveInvocation> stack = recording.spanStacks.computeIfAbsent(threadId, id -> new ArrayDeque<>());
 
         String functionName = functionName(method);
@@ -598,18 +655,23 @@ public class TracingService {
 
     /**
      * A selected method returned: the top of the thread's stack must be the same method.
-     * Then pop it and end its span. Otherwise the stack is inconsistent (see handleStackMismatch).
+     * Then pop it and end its span. Otherwise the stack is inconsistent. This happens after a caught exception,
+     * because a method that ends with an exception sends no MethodExitEvent. The stack is not repaired by popping
+     * until a matching method is found: with recursion, that could be a different call.
      */
     private void onMethodExit(RecordingState recording, MethodExitEvent event) {
         long threadId = event.thread().uniqueID();
-        if (recording.invalidThreadIds.contains(threadId)) {
+        if (recording.invalidThreadIds.contains(threadId) || recording.failedThreads.containsKey(threadId)) {
             return;
         }
         Method method = event.method();
         Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
 
         if (stack == null || stack.isEmpty() || !stack.peek().method.equals(method)) {
-            handleStackMismatch(recording, threadId, method, stack);
+            logger.severe(String.format("ExplorViz tracing: method exit does not match the span stack, "
+                    + "the thread is no longer recorded: thread=%d, method=%s, stack=%s",
+                    threadId, functionName(method), describe(stack)));
+            invalidateThread(recording, threadId, REASON_STACK_MISMATCH);
             return;
         }
 
@@ -626,18 +688,150 @@ public class TracingService {
     }
 
     /**
-     * The exit does not match the top of the span stack, or the stack is empty. Before M4 this happens
-     * after an exception, because a method that ends with an exception sends no MethodExitEvent.
-     * The stack is not repaired by popping until a matching method is found (with recursion, that could be
-     * a different call). Instead, all spans of the thread are ended as partial, and the thread's later
-     * method events are ignored until it dies or the recording ends.
+     * An exception was thrown somewhere in the JVM, and its thread waits until this method returns.
+     * If nobody catches it, all open method calls of the thread end now. Their spans must be ended before the thread
+     * goes on, because an UncaughtExceptionHandler can call more methods, which are not children of the failed ones.
+     * If the exception is caught, nothing is done yet, so the next method exit does not match the span stack.
      */
-    private void handleStackMismatch(RecordingState recording, long threadId, Method method,
-            Deque<ActiveInvocation> stack) {
-        logger.severe(String.format("ExplorViz tracing: method exit does not match the span stack, "
-                + "the thread is no longer recorded: thread=%d, method=%s, stack=%s",
-                threadId, functionName(method), describe(stack)));
-        endRemainingSpans(recording, threadId, REASON_STACK_MISMATCH, Span::end);
+    private void onException(RecordingState recording, ExceptionEvent event) {
+        final long exceptionNanos = nowNanos();
+        long threadId = event.thread().uniqueID();
+        Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
+        if (stack == null || stack.isEmpty() || event.catchLocation() != null
+                || recording.failedThreads.containsKey(threadId)) {
+            return;
+        }
+        String problem;
+        try {
+            problem = findReconciliationProblem(recording, event, stack);
+        } catch (VMDisconnectedException e) {
+            // The session ends, and that ends the open spans too.
+            return;
+        } catch (IncompatibleThreadStateException | RuntimeException e) {
+            problem = "the call stack could not be read (" + e + ")";
+        }
+        if (problem != null) {
+            abandonThread(recording, threadId, problem);
+            return;
+        }
+        logger.info(String.format("ExplorViz tracing: an uncaught exception ended %d method call(s): thread=%d, stack=%s",
+                stack.size(), threadId, describe(stack)));
+        endFailedSpans(recording, threadId, exceptionNanos);
+        observeUncaughtExceptionHandler(recording, event.thread());
+    }
+
+    /**
+     * After an uncaught exception, the thread can still run an UncaughtExceptionHandler. The JVM reports the entries of
+     * its methods, but not their exits: it takes each one for a method that the exception has ended. So the
+     * thread now stops shortly at each entry, and the call stack shows which of the earlier calls have ended.
+     */
+    private void observeUncaughtExceptionHandler(RecordingState recording, ThreadReference thread) {
+        long threadId = thread.uniqueID();
+        List<EventRequest> requests = new ArrayList<>();
+        recording.failedThreads.put(threadId, requests);
+        try {
+            EventRequestManager manager = debugSession.getVM().eventRequestManager();
+            List<String> includes = recording.configuration.getIncludes();
+            for (int i = 0; i < includes.size(); i++) {
+                MethodEntryRequest entry = manager.createMethodEntryRequest();
+                requests.add(entry);
+                recording.ownedRequests.add(entry);
+                entry.addThreadFilter(thread);
+                applyFilters(includes.get(i), pairExcludes(recording.configuration, i),
+                        entry::addClassFilter, entry::addClassExclusionFilter);
+                mark(entry, recording, EventRequest.SUSPEND_EVENT_THREAD);
+                entry.enable();
+            }
+        } catch (VMDisconnectedException e) {
+            // The session ends.
+        } catch (RuntimeException e) {
+            logger.log(Level.WARNING, "ExplorViz tracing: the UncaughtExceptionHandler of thread " + threadId
+                    + " is not recorded", e);
+            invalidateThread(recording, threadId, REASON_EXCEPTION_RECONCILIATION_FAILED);
+        }
+    }
+
+    /**
+     * A thread of {@link #observeUncaughtExceptionHandler} enters a method. Ends the spans of the calls that are not on
+     * the call stack any more. Their real end was earlier and is not known, so the spans are partial.
+     *
+     * @return false if the thread is not recorded any more.
+     */
+    private boolean endCallsWithoutExit(RecordingState recording, MethodEntryEvent event) {
+        long threadId = event.thread().uniqueID();
+        Deque<ActiveInvocation> stack = recording.spanStacks.getOrDefault(threadId, new ArrayDeque<>());
+        String problem;
+        try {
+            List<Method> callers = StackReconciliation.applyTracingFilters(
+                    StackReconciliation.readStackMethods(event.thread()), recording.configuration);
+            // The last one is the method that is being entered. It has no span yet.
+            if (!callers.isEmpty() && callers.remove(callers.size() - 1).equals(event.method())
+                    && StackReconciliation.isPrefix(callers, stack)) {
+                while (stack.size() > callers.size()) {
+                    endPartialSpan(recording, stack.pop(), REASON_METHOD_EXIT_MISSING, Span::end);
+                }
+                return true;
+            }
+            problem = "different call stack in the JVM, callers=" + describe(callers);
+        } catch (VMDisconnectedException e) {
+            // The session ends, and that ends the open spans too.
+            return false;
+        } catch (IncompatibleThreadStateException | RuntimeException e) {
+            problem = "the call stack could not be read (" + e + ")";
+        }
+        abandonThread(recording, threadId, problem);
+        return false;
+    }
+
+    /** Stops recording a thread, because it is not certain which method calls an exception has ended. */
+    private void abandonThread(RecordingState recording, long threadId, String problem) {
+        logger.warning(String.format("ExplorViz tracing: the effect of an exception is not certain, "
+                + "the thread is no longer recorded: thread=%d, reason=%s, stack=%s",
+                threadId, problem, describe(recording.spanStacks.get(threadId))));
+        invalidateThread(recording, threadId, REASON_EXCEPTION_RECONCILIATION_FAILED);
+    }
+
+    /** Returns why the effect of the exception cannot be predicted, or null if it can. */
+    private static String findReconciliationProblem(RecordingState recording, ExceptionEvent event,
+            Deque<ActiveInvocation> stack) throws IncompatibleThreadStateException {
+        List<Method> methods = StackReconciliation.readStackMethods(event.thread());
+        List<Method> unsupported = StackReconciliation.unsupportedMethods(methods);
+        if (!unsupported.isEmpty()) {
+            return "native method or class initializer on the call stack " + describe(unsupported);
+        }
+        if (StackReconciliation.isLoadingClass(methods)) {
+            return "a class is being loaded, so the JVM can replace the exception";
+        }
+        List<Method> filtered = StackReconciliation.applyTracingFilters(methods, recording.configuration);
+        if (!StackReconciliation.matchesSpanStack(filtered, stack)) {
+            return "different call stack in the JVM " + describe(filtered);
+        }
+        return null;
+    }
+
+    /**
+     * Eclipse's JDI, which VS Code uses, keeps the exception object of every event in the memory of the program until it
+     * is told not to. The normal debugger still needs the object if the user selected this exception too.
+     */
+    private static void releaseException(DebugEvent debugEvent) {
+        if (debugEvent.eventSet != null && debugEvent.eventSet.stream()
+                .anyMatch(event -> event instanceof ExceptionEvent && !isTracingEvent(event))) {
+            return;
+        }
+        try {
+            ((ExceptionEvent) debugEvent.event).exception().enableCollection();
+        } catch (VMDisconnectedException | ObjectCollectedException e) {
+            // The object is gone already.
+        }
+    }
+
+    /**
+     * The call hierarchy of the thread is not known any more. All of its spans are ended as partial, and its later
+     * events are ignored until it dies or the recording ends. Other threads are still recorded.
+     */
+    private void invalidateThread(RecordingState recording, long threadId, String reason) {
+        endRemainingSpans(recording, threadId, reason, Span::end);
+        deleteThreadRequests(recording, threadId);
         recording.invalidThreadIds.add(threadId);
     }
 
@@ -648,11 +842,15 @@ public class TracingService {
     private void onThreadDeath(RecordingState recording, ThreadDeathEvent event) {
         long threadId = event.thread().uniqueID();
         Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
-        if (stack != null && !stack.isEmpty()) {
+        if (recording.failedThreads.containsKey(threadId)) {
+            // Expected, because the JVM reports no exits here. The thread has no calls any more, so they have ended.
+            endRemainingSpans(recording, threadId, REASON_METHOD_EXIT_MISSING, Span::end);
+        } else if (stack != null && !stack.isEmpty()) {
             logger.warning(String.format("ExplorViz tracing: thread %d ended with %d open method call(s): %s",
                     threadId, stack.size(), describe(stack)));
             endRemainingSpans(recording, threadId, REASON_THREAD_TERMINATED, Span::end);
         }
+        deleteThreadRequests(recording, threadId);
         recording.spanStacks.remove(threadId);
         recording.invalidThreadIds.remove(threadId);
     }
@@ -661,12 +859,38 @@ public class TracingService {
     private static void endOpenSpans(RecordingState recording, String reason) {
         long cutoffNanos = TimeUnit.MILLISECONDS.toNanos(recording.cutoffMillis);
         for (Long threadId : new ArrayList<>(recording.spanStacks.keySet())) {
-            Deque<ActiveInvocation> stack = recording.spanStacks.get(threadId);
-            // Start times are more precise than the cutoff, so a span of the last millisecond can start after it.
-            // The top span started last: no span of the thread may end before that time.
-            long endNanos = stack.isEmpty() ? cutoffNanos : Math.max(cutoffNanos, startNanos(stack.peek().span));
+            long endNanos = notBeforeStart(recording.spanStacks.get(threadId), cutoffNanos);
             endRemainingSpans(recording, threadId, reason, span -> span.end(endNanos, TimeUnit.NANOSECONDS));
         }
+    }
+
+    /**
+     * Ends all spans of a thread (innermost first) as failed: their methods ended with an exception.
+     * This is a normal end for the recording, so the spans are not partial.
+     */
+    private static void endFailedSpans(RecordingState recording, long threadId, long exceptionNanos) {
+        Deque<ActiveInvocation> stack = recording.spanStacks.remove(threadId);
+        long endNanos = notBeforeStart(stack, exceptionNanos);
+        while (!stack.isEmpty()) {
+            Span span = stack.pop().span;
+            span.setStatus(StatusCode.ERROR);
+            span.setAttribute(PARTIAL_END, false);
+            span.end(endNanos, TimeUnit.NANOSECONDS);
+            recording.endedSpans++;
+        }
+    }
+
+    /**
+     * The clock of the spans is not the one of the given time, so a span that has just started can start after it.
+     * The top span started last: no span of the thread may end before that time.
+     */
+    private static long notBeforeStart(Deque<ActiveInvocation> stack, long nanos) {
+        return stack.isEmpty() ? nanos : Math.max(nanos, startNanos(stack.peek().span));
+    }
+
+    private static long nowNanos() {
+        Instant now = Instant.now();
+        return TimeUnit.SECONDS.toNanos(now.getEpochSecond()) + now.getNano();
     }
 
     private static long startNanos(Span span) {
@@ -686,13 +910,17 @@ public class TracingService {
             return;
         }
         while (!stack.isEmpty()) {
-            Span span = stack.pop().span;
-            span.setAttribute(PARTIAL_END, true);
-            span.setAttribute(PARTIAL_END_REASON, reason);
-            endSpan.accept(span);
-            recording.endedSpans++;
-            recording.partialSpans++;
+            endPartialSpan(recording, stack.pop(), reason, endSpan);
         }
+    }
+
+    private static void endPartialSpan(RecordingState recording, ActiveInvocation invocation, String reason,
+            Consumer<Span> endSpan) {
+        invocation.span.setAttribute(PARTIAL_END, true);
+        invocation.span.setAttribute(PARTIAL_END_REASON, reason);
+        endSpan.accept(invocation.span);
+        recording.endedSpans++;
+        recording.partialSpans++;
     }
 
     /**
@@ -711,6 +939,13 @@ public class TracingService {
         // Top of the stack first.
         return stack.stream().map(invocation -> functionName(invocation.method))
                 .collect(Collectors.joining(", ", "[", "]"));
+    }
+
+    /** The methods are in the order bottom to top, the text starts with the top like that of a span stack. */
+    private static String describe(List<Method> methods) {
+        List<String> names = methods.stream().map(TracingService::functionName).collect(Collectors.toList());
+        Collections.reverse(names);
+        return names.toString();
     }
 
     /**

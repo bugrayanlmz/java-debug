@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -25,10 +26,13 @@ import org.junit.Test;
 
 import com.microsoft.java.debug.core.Configuration;
 import com.microsoft.java.debug.core.adapter.tracing.TracingService.StopResult;
+import com.sun.jdi.IncompatibleThreadStateException;
 import com.sun.jdi.Method;
+import com.sun.jdi.ThreadReference;
 import com.sun.jdi.VMDisconnectedException;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.request.EventRequest;
+import com.sun.jdi.request.ExceptionRequest;
 import com.sun.jdi.request.MethodEntryRequest;
 
 import io.opentelemetry.sdk.common.CompletableResultCode;
@@ -646,6 +650,146 @@ public class TracingServiceTest {
         assertEquals("[true:null, false:recording_stopped, true:null]", notifications.toString());
     }
 
+    @Test
+    public void uncaughtExceptionEndsTheCallsOfItsThread() throws Exception {
+        long worker = 2;
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(worker, outer);
+        debuggee.enter(MAIN, outer);
+        debuggee.enter(MAIN, inner);
+        Thread.sleep(5);
+        // A method of a library can be the one that throws.
+        debuggee.uncaughtException(MAIN, outer, inner, FakeDebuggee.method("java.lang.Integer", "parseInt"));
+        assertEquals("inner and outer have ended, the other thread goes on.", 2, exportedSpans(2).size());
+
+        // The UncaughtExceptionHandler runs on the same thread and is not called by the failed methods.
+        EventRequest handlerRequest = lastRequest(MethodEntryRequest.class);
+        Method handler = FakeDebuggee.method("handler");
+        for (Method[] calls : new Method[][] {{handler}, {handler, inner}, {handler, inner}}) {
+            debuggee.enter(MAIN, calls[calls.length - 1]);
+            debuggee.enterSuspended(handlerRequest, MAIN, calls);
+        }
+        assertTrue(debuggee.requestsNow().contains(handlerRequest));
+        debuggee.threadDeath(MAIN);
+        assertFalse("Only needed while the thread runs.", debuggee.requestsNow().contains(handlerRequest));
+        debuggee.exit(worker, outer);
+        assertEquals(StopResult.STOPPED, service.stop());
+
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals(6, spans.size());
+        assertEquals(spans.get(1).getSpanId(), spans.get(0).getParentSpanId());
+        for (SpanData failed : spans.subList(0, 2)) {
+            assertEquals(StatusData.error(), failed.getStatus());
+            assertEquals(Boolean.FALSE, failed.getAttributes().get(TracingService.PARTIAL_END));
+            assertNull(failed.getAttributes().get(TracingService.PARTIAL_END_REASON));
+            assertEquals("All failed calls end at the same time.",
+                    spans.get(0).getEndEpochNanos(), failed.getEndEpochNanos());
+            assertTrue(failed.getEndEpochNanos() >= failed.getStartEpochNanos());
+        }
+        SpanData handlerSpan = spans.get(4);
+        for (SpanData span : spans.subList(2, 5)) {
+            assertPartial(span, "method_exit_missing");
+        }
+        assertFalse(handlerSpan.getParentSpanContext().isValid());
+        assertEquals(handlerSpan.getSpanId(), spans.get(2).getParentSpanId());
+        assertEquals(handlerSpan.getSpanId(), spans.get(3).getParentSpanId());
+        assertEquals(Boolean.FALSE, spans.get(5).getAttributes().get(TracingService.PARTIAL_END));
+    }
+
+    @Test
+    public void unexpectedCallStackAfterAnUncaughtExceptionEndsTheRecordingOfItsThread() {
+        assertTrue(service.start(CONFIGURATION));
+        int requests = debuggee.requestsNow().size();
+        debuggee.enter(MAIN, outer);
+        debuggee.uncaughtException(MAIN, outer);
+        EventRequest handlerRequest = lastRequest(MethodEntryRequest.class);
+        // outer is still running, so the exception was caught after all.
+        debuggee.enterSuspended(handlerRequest, MAIN, outer, inner);
+        assertEquals(requests, debuggee.requestsNow().size());
+        debuggee.enter(MAIN, inner);
+        assertEquals(StopResult.STOPPED, service.stop());
+        assertEquals("demo.Demo.outer", names(allSpansAfterSessionEnd()));
+    }
+
+    @Test
+    public void stopDeletesTheRequestsOfAFailedThread() {
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        debuggee.uncaughtException(MAIN, outer);
+        debuggee.enterSuspended(lastRequest(MethodEntryRequest.class), MAIN, inner);
+        assertEquals(StopResult.STOPPED, service.stop());
+        assertTrue(debuggee.requestsNow().isEmpty());
+        assertPartial(allSpansAfterSessionEnd().get(1), "recording_stopped");
+    }
+
+    private EventRequest lastRequest(Class<? extends EventRequest> type) {
+        List<EventRequest> requests = debuggee.requestsNow();
+        requests.removeIf(request -> !type.isInstance(request));
+        return requests.get(requests.size() - 1);
+    }
+
+    @Test
+    public void unclearExceptionEndsTheRecordingOfItsThread() {
+        ThreadReference unreadable = FakeDebuggee.fake(ThreadReference.class, (proxy, method, args) -> {
+            if ("frames".equals(method.getName())) {
+                throw new IncompatibleThreadStateException("not suspended");
+            }
+            return MAIN;
+        });
+        ThreadReference[] threads = {
+            FakeDebuggee.suspendedThread(MAIN, FakeDebuggee.nativeMethod("invoke"), outer, inner),
+            FakeDebuggee.suspendedThread(MAIN, FakeDebuggee.method("java.lang.Other", "<clinit>"), outer, inner),
+            FakeDebuggee.suspendedThread(MAIN, outer, inner, FakeDebuggee.method("java.lang.ClassLoader", "loadClass")),
+            FakeDebuggee.suspendedThread(MAIN, outer),
+            FakeDebuggee.suspendedThread(MAIN, outer, inner, inner),
+            FakeDebuggee.suspendedThread(MAIN, inner, outer),
+            unreadable,
+        };
+        long worker = 2;
+        for (ThreadReference thread : threads) {
+            assertTrue(service.start(CONFIGURATION));
+            debuggee.enter(worker, outer);
+            debuggee.enter(MAIN, outer);
+            debuggee.enter(MAIN, inner);
+            debuggee.uncaughtException(thread);
+            // Ignored, because the thread is not recorded any more.
+            debuggee.enter(MAIN, inner);
+            debuggee.uncaughtException(MAIN, outer, inner);
+            debuggee.exit(worker, outer);
+            assertEquals(StopResult.STOPPED, service.stop());
+        }
+        List<SpanData> spans = allSpansAfterSessionEnd();
+        assertEquals(3 * threads.length, spans.size());
+        for (int i = 0; i < spans.size(); i += 3) {
+            assertPartial(spans.get(i), "exception_reconciliation_failed");
+            assertPartial(spans.get(i + 1), "exception_reconciliation_failed");
+            assertEquals(Boolean.FALSE, spans.get(i + 2).getAttributes().get(TracingService.PARTIAL_END));
+        }
+    }
+
+    @Test
+    public void exceptionsDoNotStayInTheMemoryOfTheProgram() {
+        assertTrue(service.start(CONFIGURATION));
+        ThreadReference thread = FakeDebuggee.suspendedThread(MAIN);
+        ExceptionRequest request = debuggee.request(ExceptionRequest.class);
+        // Also if no recorded method is running.
+        debuggee.send(debuggee.exceptionEvent(request, thread, null));
+        assertEquals(1, debuggee.releasedExceptions.get());
+
+        // The user selected this exception too, and VS Code still shows it.
+        EventRequest userRequest = FakeDebuggee.fake(EventRequest.class, (proxy, method, args) -> null);
+        debuggee.send(debuggee.exceptionEvent(request, thread, null), debuggee.exceptionEvent(userRequest, thread, null));
+        assertEquals(1, debuggee.releasedExceptions.get());
+    }
+
+    /** The spans that have ended so far. The batch processor exports them later without a flush. */
+    private List<SpanData> exportedSpans(int count) throws InterruptedException {
+        for (int i = 0; i < 700 && exporter.spans.size() < count; i++) {
+            Thread.sleep(10);
+        }
+        return exporter.spans;
+    }
+
     private void awaitNotifications(int count) {
         while (notifications.size() < count) {
             sleep(1);
@@ -679,7 +823,7 @@ public class TracingServiceTest {
 
     private long generationOfActiveRequests() {
         List<EventRequest> requests = debuggee.requestsNow();
-        assertEquals("One entry, one exit and one VM death request.", 3, requests.size());
+        assertEquals("One entry, one exit, one exception and one VM death request.", 4, requests.size());
         Object generation = requests.get(0).getProperty(TracingService.GENERATION_PROPERTY);
         assertNotNull(generation);
         for (EventRequest request : requests) {

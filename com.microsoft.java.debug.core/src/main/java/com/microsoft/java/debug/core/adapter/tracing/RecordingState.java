@@ -4,6 +4,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -24,9 +25,13 @@ class RecordingState {
     // method call of the thread that has started but not yet ended.
     final Map<Long, Deque<ActiveInvocation>> spanStacks = new HashMap<>();
 
-    // Threads whose call hierarchy can no longer be reconstructed (after a stack mismatch).
+    // Threads whose call hierarchy can no longer be reconstructed (see TracingService.invalidateThread).
     // Their method events are ignored until the thread dies or the recording ends.
     final Set<Long> invalidThreadIds = new HashSet<>();
+
+    // Threads that an uncaught exception is ending, with the additional method entry requests for each of them.
+    // The JVM reports no method exits any more, see TracingService.observeUncaughtExceptionHandler.
+    final Map<Long, List<EventRequest>> failedThreads = new HashMap<>();
 
     // When the recording ended (epoch milliseconds). Set once, at the change to STOPPING.
     long cutoffMillis;

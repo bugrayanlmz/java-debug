@@ -64,6 +64,26 @@ public final class TracingConfiguration {
         return !name.isEmpty() && NAME.matcher(name).matches();
     }
 
+    /**
+     * Returns true if the method events of this class are recorded. The rules are those of the JDI class filters.
+     *
+     * @param className the name as JDI returns it, e.g. com.example.Outer$Inner.
+     */
+    boolean matches(String className) {
+        return includes.stream().anyMatch(pattern -> matches(pattern, className))
+                && excludes.stream().noneMatch(pattern -> matches(pattern, className));
+    }
+
+    private static boolean matches(String pattern, String className) {
+        if (pattern.startsWith("*")) {
+            return className.endsWith(pattern.substring(1));
+        }
+        if (pattern.endsWith("*")) {
+            return className.startsWith(pattern.substring(0, pattern.length() - 1));
+        }
+        return className.equals(pattern);
+    }
+
     public List<String> getIncludes() {
         return includes;
     }
