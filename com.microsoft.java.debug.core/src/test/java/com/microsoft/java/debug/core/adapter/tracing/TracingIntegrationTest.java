@@ -2,6 +2,7 @@ package com.microsoft.java.debug.core.adapter.tracing;
 
 import static com.microsoft.java.debug.core.adapter.tracing.TracingTestHelper.lines;
 import static com.microsoft.java.debug.core.adapter.tracing.TracingTestHelper.runTracingTest;
+import static com.microsoft.java.debug.core.adapter.tracing.TracingTestHelper.runTracingTestWith;
 import static com.microsoft.java.debug.core.adapter.tracing.TracingTestHelper.tree;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -11,6 +12,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.junit.Assume;
 import org.junit.Test;
 
 import com.microsoft.java.debug.core.IDebugSession;
@@ -20,9 +22,11 @@ import com.microsoft.java.debug.core.adapter.ProviderContext;
 import com.microsoft.java.debug.core.adapter.handler.ConfigurationDoneRequestHandler;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.CaughtExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.CaughtInSameMethodExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.ClassInitializationExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.FinallyAndRethrowExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.LibraryExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.MissingClassExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.NativeMethodExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.NestedCallsExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.RecursiveCallsExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.RecursiveExceptionExample;
@@ -30,11 +34,11 @@ import com.microsoft.java.debug.core.adapter.tracing.testprograms.SynchronizedEx
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtInitializerExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtLibraryExceptionExample;
+import com.microsoft.java.debug.core.adapter.tracing.testprograms.VirtualThreadExample;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
 import com.microsoft.java.debug.core.protocol.Requests.Command;
-import com.sun.jdi.Bootstrap;
 
 import io.opentelemetry.sdk.trace.data.SpanData;
 
@@ -150,6 +154,19 @@ public class TracingIntegrationTest {
     }
 
     @Test(timeout = 60000)
+    public void exceptionInAVirtualThread() throws Exception {
+        Assume.assumeTrue("Virtual threads need Java 21.", Runtime.version().feature() >= 21);
+        assertEquals(lines(
+                "main",
+                "  Task.<init>",
+                "  done",
+                "Task.run",
+                "  Task.validate ERROR",
+                "  Task.recover"),
+                tree(VirtualThreadExample.class, runTracingTest(VirtualThreadExample.class)));
+    }
+
+    @Test(timeout = 60000)
     public void uncaughtException() throws Exception {
         assertEquals(lines(
                 "main",
@@ -199,6 +216,34 @@ public class TracingIntegrationTest {
                         "native method or class initializer on the call stack")));
     }
 
+    /** The JVM names a catch block in process(), but process() does not catch the exception. */
+    @Test(timeout = 60000)
+    public void replacedExceptionOfAClassInitializerEndsOnlyTheRecordingOfItsThread() throws Exception {
+        assertEquals(lines(
+                "main",
+                "  Worker.<init>",
+                "  done",
+                "Worker.run partial:exception_reconciliation_failed",
+                "  Worker.process partial:exception_reconciliation_failed",
+                "    Configuration.<clinit> partial:exception_reconciliation_failed",
+                "      Configuration.initialize partial:exception_reconciliation_failed"),
+                tree(ClassInitializationExample.class, runTracingTest(ClassInitializationExample.class,
+                        "native method or class initializer on the call stack")));
+    }
+
+    /** The JVM names the first catch block in run(), but the native method throws a different exception. */
+    @Test(timeout = 60000)
+    public void exceptionReplacedByANativeMethodEndsOnlyTheRecordingOfItsThread() throws Exception {
+        assertEquals(lines(
+                "main",
+                "  Worker.<init>",
+                "  done",
+                "Worker.run partial:exception_reconciliation_failed",
+                "  Worker.validate partial:exception_reconciliation_failed"),
+                tree(NativeMethodExample.class, runTracingTestWith(TracingTestHelper.NATIVE_REFLECTION,
+                        NativeMethodExample.class, "native method or class initializer on the call stack")));
+    }
+
     @Test(timeout = 60000)
     public void missingClassIsNotTakenForAnUncaughtException() throws Exception {
         assertEquals(lines(
@@ -223,7 +268,7 @@ public class TracingIntegrationTest {
         List<Object> sentEvents = new CopyOnWriteArrayList<>();
         ProviderContext providers = new ProviderContext();
         providers.registerProvider(IVirtualMachineManagerProvider.class, FakeDebuggee.fake(
-                IVirtualMachineManagerProvider.class, (proxy, method, args) -> Bootstrap.virtualMachineManager()));
+                IVirtualMachineManagerProvider.class, (proxy, method, args) -> TracingTestHelper.virtualMachineManager));
         DebugAdapterContext context = new DebugAdapterContext(
                 FakeDebuggee.fake(IProtocolServer.class, (proxy, method, args) -> sentEvents.add(args[0])), providers);
         IDebugSession session = TracingTestHelper.launch(NestedCallsExample.class);

@@ -122,8 +122,12 @@ public abstract class AdapterTestCase {
     @After
     public void endSession() throws Exception {
         DebugSettings.getCurrent().exceptionFilters = null;
-        recording.terminate(TracingService.REASON_VM_DISCONNECTED);
-        TracingTestHelper.end(session);
+        if (recording != null) {
+            recording.terminate(TracingService.REASON_VM_DISCONNECTED);
+        }
+        if (session != null) {
+            TracingTestHelper.end(session);
+        }
     }
 
     protected void startProgram() {

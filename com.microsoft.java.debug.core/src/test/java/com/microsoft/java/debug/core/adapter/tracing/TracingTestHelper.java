@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -26,6 +27,7 @@ import com.microsoft.java.debug.core.DebugUtility;
 import com.microsoft.java.debug.core.IDebugSession;
 import com.sun.jdi.Bootstrap;
 import com.sun.jdi.VirtualMachineManager;
+import com.sun.jdi.event.Event;
 
 import io.opentelemetry.api.trace.SpanId;
 import io.opentelemetry.api.trace.StatusCode;
@@ -45,10 +47,28 @@ final class TracingTestHelper {
     static final String PROGRAMS = TracingTestHelper.class.getPackage().getName() + ".testprograms.";
     private static final long TIMEOUT_SECONDS = 20;
 
+    /** Makes reflection use native methods. JDK 17 does not know this option and does it anyway. */
+    static final String NATIVE_REFLECTION = "-Djdk.reflect.useNativeAccessorOnly=true";
+
     /** The JDI implementation. VS Code uses the one of Eclipse, which behaves differently in some details. */
-    static VirtualMachineManager virtualMachineManager = Bootstrap.virtualMachineManager();
+    static VirtualMachineManager virtualMachineManager = createVirtualMachineManager();
+
+    /** Runs on the EventHub thread before the tracing service gets the event, e.g. to delay it. */
+    static volatile Consumer<Event> beforeTracing = event -> { };
 
     private TracingTestHelper() {
+    }
+
+    private static VirtualMachineManager createVirtualMachineManager() {
+        if (!Boolean.getBoolean("explorviz.test.eclipseJdi")) {
+            return Bootstrap.virtualMachineManager();
+        }
+        try {
+            // Only on the class path if the tests are started as described in README.md.
+            return (VirtualMachineManager) Class.forName("org.eclipse.jdi.Bootstrap").getMethod("virtualMachineManager").invoke(null);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Eclipse's JDI is not on the class path", e);
+        }
     }
 
     /**
@@ -58,13 +78,19 @@ final class TracingTestHelper {
      * @return the spans as they were just before the OpenTelemetry SDK was shut down.
      */
     static List<SpanData> runTracingTest(Class<?> program, String... expectedWarnings) throws Exception {
+        return runTracingTestWith("", program, expectedWarnings);
+    }
+
+    /** Like {@link #runTracingTest}, but with options for the JVM of the program. */
+    static List<SpanData> runTracingTestWith(String vmArguments, Class<?> program, String... expectedWarnings) throws Exception {
         SnapshotExporter exporter = new SnapshotExporter();
         List<String> problems = new CopyOnWriteArrayList<>();
         String output = "";
         Handler logHandler = collectWarnings(problems, expectedWarnings);
         Logger logger = Logger.getLogger(Configuration.LOGGER_NAME);
 
-        IDebugSession session = launch(program);
+        IDebugSession session = launch(program, vmArguments);
+        session.getEventHub().events().subscribe(debugEvent -> beforeTracing.accept(debugEvent.event), error -> { });
         TracingService service = null;
         logger.addHandler(logHandler);
         try {
@@ -95,9 +121,13 @@ final class TracingTestHelper {
 
     /** Starts the program in its own JVM, which waits until the session is started. */
     static IDebugSession launch(Class<?> program) throws Exception {
+        return launch(program, "");
+    }
+
+    static IDebugSession launch(Class<?> program, String vmArguments) throws Exception {
         String classPath = new File(program.getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
         String java = new File(System.getProperty("java.home"), "bin/java").getPath();
-        return DebugUtility.launch(virtualMachineManager, program.getName(), "", "", "", classPath, null, null, java);
+        return DebugUtility.launch(virtualMachineManager, program.getName(), "", vmArguments, "", classPath, null, null, java);
     }
 
     /** Makes sure that no JVM is left, also if a thread of the program is still suspended. The EventHub ends with it. */
