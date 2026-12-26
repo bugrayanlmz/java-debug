@@ -37,7 +37,7 @@ All tests passed on macOS (arm64) in December 2026 with these versions:
 
 | JDK | JDI |
 |---|---|
-| 17 (without the two tests of virtual threads) | JDK 17 |
+| 17 (without the tests of virtual threads) | JDK 17 |
 | 21.0.13 | JDK 21 |
 | 23.0.2 | JDK 23 |
 | 21.0.13 | Eclipse (`org.eclipse.jdt.debug` 3.25.0) |
@@ -53,7 +53,10 @@ All tests passed on macOS (arm64) in December 2026 with these versions:
 | `finally`, rethrown and replaced exceptions | Each exception is handled on its own | `finallyAndRethrownExceptions` |
 | `synchronized` | The hidden catch block of the compiler changes nothing | `exceptionInSynchronizedCode` |
 | Exception passes library methods | Correct parents, although the library is not recorded | `exceptionsAcrossLibraryMethods` |
-| Exception in a virtual thread (Java 21) | Same as in other threads | `exceptionInAVirtualThread` |
+| Virtual and platform threads run the same methods (Java 21) | Only the platform threads are recorded | `VirtualThreadTest` |
+| Exception in a virtual thread (Java 21) | No temporary breakpoint, the recording goes on | `VirtualThreadTest` |
+| Breakpoint, exception breakpoint and Step Over in a virtual thread | The user stops as usual, the recording goes on | `VirtualThreadTest` |
+| Event of a thread that does not exist any more | Recorded if it was a platform thread | `platformThreadIsRecordedAfterItsEnd` (simulated events) |
 | Uncaught exception | All calls end before the `UncaughtExceptionHandler` runs | `uncaughtException`, `uncaughtExceptionOfALibrary` |
 | Native method replaces the exception | The recording of this thread ends | `exceptionReplacedByANativeMethod...` |
 | Class initializer fails | The recording of this thread ends | `exceptionInAClassInitializer...`, `replacedExceptionOfAClassInitializer...` |
@@ -78,9 +81,14 @@ All tests passed on macOS (arm64) in December 2026 with these versions:
   thread never reaches (`CatchLocationAssumptionTest`). So the tracing service does not rely on it in these cases.
 - After an uncaught exception, the JVM reports no exits for the methods of the `UncaughtExceptionHandler`. Their spans have
   the right parents, but they are partial with the reason `method_exit_missing` (`uncaughtException`).
+- The JVM cannot say whether a thread was virtual if the thread was already garbage collected. This happens if the tracing
+  service is far behind the program. So the tracing service remembers the platform threads from their start events, and
+  asks `ThreadReference.isVirtual()` only for the others.
 
 ## Not supported
 
+- **Virtual threads.** Their methods are not recorded on purpose, but the program can use them, and the user can debug them.
+  The JVM still sends their events to the debug adapter, so they still cost time.
 - **Native methods and class initializers on the call stack.** The recording of the thread ends at the exception, even if
   the program catches it normally. This is common: it happened in 8 of 18 everyday operations on JDK 21, and in 10 of 18 on
   JDK 17. Examples are a missing file, a refused connection, an interrupted `sleep()`, and on JDK 17 also reflection.

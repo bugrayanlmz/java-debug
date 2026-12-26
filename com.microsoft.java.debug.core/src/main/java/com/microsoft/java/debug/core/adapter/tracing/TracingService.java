@@ -33,6 +33,7 @@ import com.sun.jdi.event.LocatableEvent;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.ThreadDeathEvent;
+import com.sun.jdi.event.ThreadStartEvent;
 import com.sun.jdi.event.VMDeathEvent;
 import com.sun.jdi.event.VMDisconnectEvent;
 import com.sun.jdi.request.BreakpointRequest;
@@ -200,6 +201,9 @@ public class TracingService {
             exporter = getOrCreateTelemetry();
             recording.exportedSpansAtStart = exporter.getExportedSpans();
             createRequests(recording);
+            for (ThreadReference thread : debugSession.getVM().allThreads()) {
+                addPlatformThread(recording, thread);
+            }
             for (EventRequest request : recording.ownedRequests) {
                 request.enable();
             }
@@ -585,7 +589,7 @@ public class TracingService {
         try {
             Event event = debugEvent.event;
             if (event instanceof MethodEntryEvent || event instanceof MethodExitEvent
-                    || event instanceof ThreadDeathEvent) {
+                    || event instanceof ThreadStartEvent || event instanceof ThreadDeathEvent) {
                 onRecordingEvent(event);
             } else if (event instanceof BreakpointEvent) {
                 if (isTracingEvent(event)) {
@@ -621,12 +625,42 @@ public class TracingService {
                 return;
             }
             RecordingState recording = currentRecording;
-            if (event instanceof ThreadDeathEvent) {
-                // Thread events do not come from tracing requests, so there is no ownership check.
+            // Thread events do not come from tracing requests, so there is no ownership check.
+            if (event instanceof ThreadStartEvent) {
+                addPlatformThread(recording, ((ThreadStartEvent) event).thread());
+            } else if (event instanceof ThreadDeathEvent) {
                 onThreadDeath(recording, (ThreadDeathEvent) event);
-            } else if (isOwnedBy(recording, event.request())) {
+            } else if (isOwnedBy(recording, event.request())
+                    && isPlatformThread(recording, ((LocatableEvent) event).thread())) {
                 onOwnedEvent(recording, (LocatableEvent) event);
             }
+        }
+    }
+
+    /**
+     * Virtual threads are not recorded: their events must not change the recording. They are still debugged as usual.
+     * Usually the thread is already known from its start, so the JVM is not asked at every event. It could not even
+     * answer if the thread has ended in the meantime. Then an unknown thread is a virtual one, because their starts are not
+     * reported.
+     */
+    private static boolean isPlatformThread(RecordingState recording, ThreadReference thread) {
+        if (recording.platformThreadIds.contains(thread.uniqueID())) {
+            return true;
+        }
+        if (VirtualThreads.isVirtual(thread, true)) {
+            return false;
+        }
+        recording.platformThreadIds.add(thread.uniqueID());
+        return true;
+    }
+
+    /**
+     * Remembers a thread that exists at START or starts later. The debugger asks the JVM only for the starts of platform
+     * threads, but the JDI of the JDK reports virtual threads too.
+     */
+    private static void addPlatformThread(RecordingState recording, ThreadReference thread) {
+        if (!VirtualThreads.isVirtual(thread, false)) {
+            recording.platformThreadIds.add(thread.uniqueID());
         }
     }
 
@@ -941,6 +975,7 @@ public class TracingService {
         deleteThreadRequests(recording, threadId);
         recording.spanStacks.remove(threadId);
         recording.invalidThreadIds.remove(threadId);
+        recording.platformThreadIds.remove(threadId);
     }
 
     /** Ends the open spans of all threads as partial, at the cutoff of the recording. */

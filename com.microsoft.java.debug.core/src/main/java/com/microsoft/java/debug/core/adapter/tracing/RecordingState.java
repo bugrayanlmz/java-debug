@@ -25,6 +25,9 @@ class RecordingState {
     // method call of the thread that has started but not yet ended.
     final Map<Long, Deque<ActiveInvocation>> spanStacks = new HashMap<>();
 
+    // Threads that are known to be platform threads. Only their events are recorded, see TracingService.isPlatformThread.
+    final Set<Long> platformThreadIds = new HashSet<>();
+
     // Threads whose call hierarchy can no longer be reconstructed (see TracingService.invalidateThread).
     // Their method events are ignored until the thread dies or the recording ends.
     final Set<Long> invalidThreadIds = new HashSet<>();

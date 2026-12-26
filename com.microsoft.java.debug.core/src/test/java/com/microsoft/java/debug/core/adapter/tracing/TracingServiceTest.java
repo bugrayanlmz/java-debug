@@ -22,6 +22,7 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Test;
 
 import com.microsoft.java.debug.core.Configuration;
@@ -885,6 +886,48 @@ public class TracingServiceTest {
             assertPartial(spans.get(i + 1), "exception_reconciliation_failed");
             assertEquals(Boolean.FALSE, spans.get(i + 2).getAttributes().get(TracingService.PARTIAL_END));
         }
+    }
+
+    @Test
+    public void virtualThreadsDoNotChangeTheRecording() {
+        Assume.assumeTrue("Virtual threads need Java 21.", Runtime.version().feature() >= 21);
+        long virtual = FakeDebuggee.VIRTUAL;
+        assertTrue(service.start(CONFIGURATION));
+        debuggee.enter(MAIN, outer);
+        List<EventRequest> requests = debuggee.requestsNow();
+        debuggee.threadStart(virtual);
+        debuggee.enter(virtual, outer);
+        debuggee.enter(virtual, inner);
+        // An exit without an entry would be a stack mismatch, and both exceptions would need a reaction.
+        debuggee.exit(virtual, outer);
+        debuggee.caughtException(virtual, outer, inner);
+        debuggee.uncaughtException(virtual, outer, inner);
+        assertEquals("No breakpoint and no handler requests.", requests, debuggee.requestsNow());
+        assertEquals("The program can forget the exceptions.", 2, debuggee.releasedExceptions.get());
+        debuggee.threadDeath(virtual);
+        debuggee.exit(MAIN, outer);
+
+        SpanData span = onlySpanAfterSessionEnd();
+        assertEquals("demo.Demo.outer", span.getName());
+        assertEquals(Boolean.FALSE, span.getAttributes().get(TracingService.PARTIAL_END));
+    }
+
+    /** The adapter can be so late that the JVM has already forgotten the thread of an event. */
+    @Test
+    public void platformThreadIsRecordedAfterItsEnd() {
+        Assume.assumeTrue("Virtual threads need Java 21.", Runtime.version().feature() >= 21);
+        long platform = FakeDebuggee.COLLECTED;
+        long virtual = FakeDebuggee.COLLECTED + 1;
+        assertTrue(service.start(CONFIGURATION));
+        // The JVM reports the starts of platform threads only.
+        debuggee.threadStart(platform);
+        debuggee.enter(platform, outer);
+        debuggee.enter(virtual, inner);
+        debuggee.exit(platform, outer);
+        debuggee.exit(virtual, inner);
+        debuggee.threadDeath(platform);
+
+        assertEquals("demo.Demo.outer", onlySpanAfterSessionEnd().getName());
     }
 
     @Test

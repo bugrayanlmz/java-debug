@@ -12,7 +12,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-import org.junit.Assume;
 import org.junit.Test;
 
 import com.microsoft.java.debug.core.IDebugSession;
@@ -34,7 +33,6 @@ import com.microsoft.java.debug.core.adapter.tracing.testprograms.SynchronizedEx
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtInitializerExceptionExample;
 import com.microsoft.java.debug.core.adapter.tracing.testprograms.UncaughtLibraryExceptionExample;
-import com.microsoft.java.debug.core.adapter.tracing.testprograms.VirtualThreadExample;
 import com.microsoft.java.debug.core.protocol.Events;
 import com.microsoft.java.debug.core.protocol.IProtocolServer;
 import com.microsoft.java.debug.core.protocol.Messages.Response;
@@ -151,19 +149,6 @@ public class TracingIntegrationTest {
                 "    Task.call ERROR",
                 "  recover"),
                 tree(LibraryExceptionExample.class, runTracingTest(LibraryExceptionExample.class)));
-    }
-
-    @Test(timeout = 60000)
-    public void exceptionInAVirtualThread() throws Exception {
-        Assume.assumeTrue("Virtual threads need Java 21.", Runtime.version().feature() >= 21);
-        assertEquals(lines(
-                "main",
-                "  Task.<init>",
-                "  done",
-                "Task.run",
-                "  Task.validate ERROR",
-                "  Task.recover"),
-                tree(VirtualThreadExample.class, runTracingTest(VirtualThreadExample.class)));
     }
 
     @Test(timeout = 60000)

@@ -18,6 +18,7 @@ import com.sun.jdi.event.EventSet;
 import com.sun.jdi.event.ExceptionEvent;
 import com.sun.jdi.Location;
 import com.sun.jdi.Method;
+import com.sun.jdi.ObjectCollectedException;
 import com.sun.jdi.ObjectReference;
 import com.sun.jdi.ReferenceType;
 import com.sun.jdi.request.ExceptionRequest;
@@ -29,6 +30,7 @@ import com.sun.jdi.event.Event;
 import com.sun.jdi.event.MethodEntryEvent;
 import com.sun.jdi.event.MethodExitEvent;
 import com.sun.jdi.event.ThreadDeathEvent;
+import com.sun.jdi.event.ThreadStartEvent;
 import com.sun.jdi.event.VMDeathEvent;
 import com.sun.jdi.event.VMDisconnectEvent;
 import com.sun.jdi.request.BreakpointRequest;
@@ -45,6 +47,11 @@ import io.reactivex.subjects.PublishSubject;
  * Only the JDI calls that the tracing service uses are supported.
  */
 class FakeDebuggee {
+    /** From this id on, a thread is a virtual thread. */
+    static final long VIRTUAL = 1000;
+    /** From this id on, the JVM does not know the thread any more, because it has ended and was garbage collected. */
+    static final long COLLECTED = 2000;
+
     /** JDI requests that exist in the fake JVM. */
     final List<EventRequest> activeRequests = new CopyOnWriteArrayList<>();
     final PublishSubject<DebugEvent> events = PublishSubject.create();
@@ -85,8 +92,16 @@ class FakeDebuggee {
                     throw new UnsupportedOperationException(method.getName());
             }
         });
-        VirtualMachine vm = fake(VirtualMachine.class, (proxy, method, args) ->
-                "canPopFrames".equals(method.getName()) ? true : manager);
+        VirtualMachine vm = fake(VirtualMachine.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "canPopFrames":
+                    return true;
+                case "allThreads":
+                    return new ArrayList<ThreadReference>();
+                default:
+                    return manager;
+            }
+        });
         IEventHub eventHub = fake(IEventHub.class, (proxy, method, args) -> events);
         return fake(IDebugSession.class, (proxy, method, args) -> {
             switch (method.getName()) {
@@ -154,7 +169,23 @@ class FakeDebuggee {
             // JDI returns the top frame first.
             frames.add(0, fake(StackFrame.class, (proxy, method, args) -> location));
         }
-        return fake(ThreadReference.class, (proxy, method, args) -> "frames".equals(method.getName()) ? frames : threadId);
+        return thread(threadId, frames);
+    }
+
+    private static ThreadReference thread(long threadId, List<StackFrame> frames) {
+        return fake(ThreadReference.class, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "frames":
+                    return frames;
+                case "isVirtual":
+                    if (threadId >= COLLECTED) {
+                        throw new ObjectCollectedException();
+                    }
+                    return threadId >= VIRTUAL;
+                default:
+                    return threadId;
+            }
+        });
     }
 
     /** An exception that nobody catches, thrown by the last of these methods. */
@@ -219,6 +250,10 @@ class FakeDebuggee {
         send(event(MethodExitEvent.class, request(MethodExitRequest.class), threadId, method));
     }
 
+    void threadStart(long threadId) {
+        send(event(ThreadStartEvent.class, null, threadId, null));
+    }
+
     void threadDeath(long threadId) {
         send(event(ThreadDeathEvent.class, null, threadId, null));
     }
@@ -252,7 +287,7 @@ class FakeDebuggee {
     }
 
     static <T extends Event> T event(Class<T> type, EventRequest request, long threadId, Method jdiMethod) {
-        ThreadReference thread = fake(ThreadReference.class, (proxy, method, args) -> threadId);
+        ThreadReference thread = thread(threadId, null);
         return fake(type, (proxy, method, args) -> {
             switch (method.getName()) {
                 case "request":

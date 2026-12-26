@@ -167,8 +167,12 @@ public abstract class AdapterTestCase {
 
     /** Stops at every caught exception of the program, but not at those that the JDK throws and catches at startup. */
     protected void stopAtCaughtExceptions() {
+        stopAtCaughtExceptions(program.getName());
+    }
+
+    protected void stopAtCaughtExceptions(String className) {
         Requests.ExceptionFilters filters = new Requests.ExceptionFilters();
-        filters.allowClasses = new String[] {program.getName()};
+        filters.allowClasses = new String[] {className};
         DebugSettings.getCurrent().exceptionFilters = filters;
         Requests.SetExceptionBreakpointsArguments selection = new Requests.SetExceptionBreakpointsArguments();
         selection.filters = new String[] {Types.ExceptionBreakpointFilter.CAUGHT_EXCEPTION_FILTER_NAME};
@@ -182,8 +186,12 @@ public abstract class AdapterTestCase {
     }
 
     protected void whenLoaded(Consumer<ReferenceType> action) {
+        whenLoaded(program.getName(), action);
+    }
+
+    protected void whenLoaded(String className, Consumer<ReferenceType> action) {
         ClassPrepareRequest request = session.getVM().eventRequestManager().createClassPrepareRequest();
-        request.addClassFilter(program.getName());
+        request.addClassFilter(className);
         request.enable();
         session.getEventHub().events().filter(debugEvent -> debugEvent.event instanceof ClassPrepareEvent)
                 .subscribe(debugEvent -> action.accept(((ClassPrepareEvent) debugEvent.event).referenceType()), error -> { });
